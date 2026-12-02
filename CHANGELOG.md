@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.11.1] - 2026-12-01
+
+Requires **Paper 26.3** and **Java 25 or newer**.
+
+### Fixed
+
+- World spawn respawns preserve the configured yaw and pitch when players select **Respawn at spawn** or the menu times out and falls back to world spawn.
+- Corrected the rotation sent to Multiverse-Core so a horizontal heading can no longer make players look straight down.
+
 ## [1.11.0] - 2026-11-24
 
 Requires **Paper 26.3** and **Java 25 or newer**.

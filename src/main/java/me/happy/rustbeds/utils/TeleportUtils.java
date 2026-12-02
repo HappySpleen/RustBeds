@@ -76,13 +76,14 @@ public final class TeleportUtils {
     }
 
     private static String buildDestination(Location location) {
+        // Multiverse exact destinations take pitch before yaw.
         return String.format(Locale.US, "e:%s:%.3f,%.3f,%.3f:%.2f:%.2f",
                 location.getWorld().getName(),
                 location.getX(),
                 location.getY(),
                 location.getZ(),
-                location.getYaw(),
-                location.getPitch());
+                location.getPitch(),
+                location.getYaw());
     }
 
     private static RustBeds getPlugin() {

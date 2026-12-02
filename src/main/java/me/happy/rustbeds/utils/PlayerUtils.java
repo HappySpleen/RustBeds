@@ -27,13 +27,17 @@ public class PlayerUtils {
     static RustBeds plugin = RustBeds.getInstance();
 
     public static String locationToString(Location loc) {
-        return loc.getWorld().getName() + ":" + loc.getX() + ":" + loc.getY() + ":" + loc.getZ();
+        return loc.getWorld().getName() + ":" + loc.getX() + ":" + loc.getY() + ":" + loc.getZ()
+                + ":" + loc.getYaw() + ":" + loc.getPitch();
     }
 
     public static Location stringToLocation(String locString) {
         String[] loc = locString.split(":");
+        // Pending respawns saved by older versions only contain the world and coordinates.
+        float yaw = loc.length >= 6 ? Float.parseFloat(loc[4]) : 0.0f;
+        float pitch = loc.length >= 6 ? Float.parseFloat(loc[5]) : 0.0f;
         return new Location(Bukkit.getWorld(loc[0]), Double.parseDouble(loc[1]), Double.parseDouble(loc[2]),
-                Double.parseDouble(loc[3]));
+                Double.parseDouble(loc[3]), yaw, pitch);
     }
 
     public static void setPropPlayer(Player p) {

@@ -1,7 +1,9 @@
 package me.happy.rustbeds.listeners;
 
 import me.happy.rustbeds.RustBeds;
+import me.happy.rustbeds.gui.AdminBedsMenuHolder;
 import me.happy.rustbeds.gui.MenuItems;
+import me.happy.rustbeds.gui.RespawnMenuHolder;
 import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.PlayerBedsData;
 import me.happy.rustbeds.utils.AuditLog;
@@ -12,12 +14,16 @@ import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.inventory.PrepareAnvilEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.AnvilInventory;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.MenuType;
@@ -32,6 +38,7 @@ import java.util.UUID;
 
 import static me.happy.rustbeds.utils.PlayerUtils.loadPlayerBedsData;
 import static me.happy.rustbeds.utils.PlayerUtils.savePlayerBedsData;
+import static me.happy.rustbeds.utils.PlayerUtils.sendStorageFailure;
 
 public class BedMenuInputListener implements Listener {
     private static final Map<UUID, RenamePrompt> RENAME_PROMPTS = new HashMap<>();
@@ -44,6 +51,22 @@ public class BedMenuInputListener implements Listener {
         BedMenuInputListener.plugin = plugin;
     }
 
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onInventoryDrag(InventoryDragEvent event) {
+        InventoryView view = event.getView();
+        Inventory top = view.getTopInventory();
+        int topSize = top.getSize();
+        if (event.getRawSlots().stream().noneMatch(slot -> slot >= 0 && slot < topSize)) {
+            return;
+        }
+
+        InventoryHolder holder = top.getHolder(false);
+        if (holder instanceof RespawnMenuHolder || holder instanceof AdminBedsMenuHolder
+                || (event.getWhoClicked() instanceof Player player && getAnvilPrompt(player, view) != null)) {
+            event.setCancelled(true);
+        }
+    }
+
     public static void beginRenamePrompt(Player player, String bedUuid, int returnPage, String currentName) {
         beginRenamePrompt(player, RenamePrompt.player(bedUuid, returnPage, currentName));
     }
@@ -54,26 +77,31 @@ public class BedMenuInputListener implements Listener {
     }
 
     private static void beginRenamePrompt(Player player, RenamePrompt prompt) {
+        if (!canRename(player, prompt)) {
+            return;
+        }
+        RENAME_PROMPTS.put(player.getUniqueId(), prompt);
         if (!plugin.getBedrockMenus().rename(player,
                 plugin.message("rename-anvil-title", "Rename respawn point"),
                 plugin.message("rename-anvil-input-lore", "Enter a new respawn point name."),
-                prompt.currentName(), input -> handleBedrockRename(player, prompt, input), () -> {
-                    if (!checkBedrockRenamePermission(player, prompt)) {
+                prompt.currentName(), prompt, input -> handleBedrockRename(player, prompt, input), () -> {
+                    if (!isCurrentPrompt(player, prompt) || !canRename(player, prompt)) {
                         return;
                     }
+                    RENAME_PROMPTS.remove(player.getUniqueId());
                     player.sendMessage(ChatColor.YELLOW + plugin.message("rename-prompt-cancelled", "Renaming cancelled."));
                     reopenPromptMenu(player, prompt);
                 })) {
-            RENAME_PROMPTS.put(player.getUniqueId(), prompt);
             openRenameAnvil(player, prompt);
         }
     }
 
     private static void handleBedrockRename(Player player, RenamePrompt prompt, String input) {
-        if (!checkBedrockRenamePermission(player, prompt)) {
+        if (!isCurrentPrompt(player, prompt) || !canRename(player, prompt)) {
             return;
         }
 
+        RENAME_PROMPTS.remove(player.getUniqueId());
         String name = input == null ? "" : input.replaceAll("[\\x00-\\x1F\\x7F\u00A7]", "").trim();
         if (name.isBlank()) {
             player.sendMessage(ChatColor.RED + plugin.message("rename-prompt-empty",
@@ -86,15 +114,34 @@ public class BedMenuInputListener implements Listener {
             handleRenameInput(player, prompt, name);
             return;
         }
-        beginRenamePrompt(player, prompt);
+        beginRenamePrompt(player, new RenamePrompt(prompt.ownerId(), prompt.bedUuid(), prompt.returnPage(),
+                prompt.currentName(), null));
     }
 
-    private static boolean checkBedrockRenamePermission(Player player, RenamePrompt prompt) {
-        if (prompt.isAdminPrompt() && !plugin.hasAdminPermission(player)) {
-            AdminBedsMenuHandler.openOwnerMenu(player, 0);
-            return false;
+    private static boolean isCurrentPrompt(Player player, RenamePrompt prompt) {
+        return RENAME_PROMPTS.get(player.getUniqueId()) == prompt;
+    }
+
+    private static boolean canRename(Player player, RenamePrompt prompt) {
+        if (!prompt.isAdminPrompt() || plugin.hasAdminPermission(player)) {
+            return true;
         }
-        return true;
+        if (isCurrentPrompt(player, prompt)) {
+            RENAME_PROMPTS.remove(player.getUniqueId());
+        }
+        plugin.getBedrockMenus().close(player.getUniqueId(), prompt);
+        AnvilView view = prompt.anvilView();
+        if (view != null && player.getOpenInventory() == view) {
+            clearRenameAnvilItems(view);
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (player.isOnline() && player.getOpenInventory() == view) {
+                    player.closeInventory();
+                    cleanPlayerRenameItems(player);
+                }
+            });
+        }
+        AdminBedsMenuHandler.sendPermissionDenied(player);
+        return false;
     }
 
     @EventHandler
@@ -104,7 +151,7 @@ public class BedMenuInputListener implements Listener {
             return;
         }
 
-        RenamePrompt prompt = RENAME_PROMPTS.get(player.getUniqueId());
+        RenamePrompt prompt = getAnvilPrompt(player, event.getView());
         if (prompt == null) {
             return;
         }
@@ -123,28 +170,35 @@ public class BedMenuInputListener implements Listener {
             return;
         }
 
-        RenamePrompt prompt = RENAME_PROMPTS.get(player.getUniqueId());
+        InventoryView view = event.getView();
+        RenamePrompt prompt = getAnvilPrompt(player, view);
         if (prompt == null) {
             return;
         }
 
         event.setCancelled(true);
-        if (event.getRawSlot() != ANVIL_RESULT_SLOT) {
+        if (!canRename(player, prompt) || event.getRawSlot() != ANVIL_RESULT_SLOT) {
             return;
         }
 
-        String input = getAnvilRenameText(event.getView(), prompt).trim();
+        String input = getAnvilRenameText(view, prompt).trim();
         if (input.isBlank()) {
             player.sendMessage(ChatColor.RED + plugin.message("rename-prompt-empty",
                     "Respawn point name cannot be empty."));
             return;
         }
 
-        RENAME_PROMPTS.remove(player.getUniqueId());
-        clearRenameAnvilItems(event.getView());
-        player.closeInventory();
-        cleanPlayerRenameItems(player);
-        handleRenameInput(player, prompt, input);
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (!player.isOnline() || player.getOpenInventory() != view || !isCurrentPrompt(player, prompt)
+                    || !canRename(player, prompt)) {
+                return;
+            }
+            RENAME_PROMPTS.remove(player.getUniqueId());
+            clearRenameAnvilItems(view);
+            player.closeInventory();
+            cleanPlayerRenameItems(player);
+            handleRenameInput(player, prompt, input);
+        });
     }
 
     @EventHandler
@@ -157,18 +211,22 @@ public class BedMenuInputListener implements Listener {
             return;
         }
 
-        RenamePrompt prompt = RENAME_PROMPTS.remove(player.getUniqueId());
+        RenamePrompt prompt = getAnvilPrompt(player, event.getView());
         if (prompt == null) {
             return;
         }
+        RENAME_PROMPTS.remove(player.getUniqueId());
 
         clearRenameAnvilItems(event.getInventory());
         Bukkit.getScheduler().runTask(plugin, () -> {
-            if (!player.isOnline()) {
+            if (!player.isOnline() || RENAME_PROMPTS.containsKey(player.getUniqueId())) {
                 return;
             }
 
             cleanPlayerRenameItems(player);
+            if (!canRename(player, prompt)) {
+                return;
+            }
             player.sendMessage(ChatColor.YELLOW + plugin.message("rename-prompt-cancelled", "Renaming cancelled."));
             reopenPromptMenu(player, prompt);
         });
@@ -176,7 +234,11 @@ public class BedMenuInputListener implements Listener {
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
-        RENAME_PROMPTS.remove(event.getPlayer().getUniqueId());
+        UUID playerId = event.getPlayer().getUniqueId();
+        RenamePrompt prompt = RENAME_PROMPTS.remove(playerId);
+        if (prompt != null) {
+            plugin.getBedrockMenus().close(playerId, prompt);
+        }
         cleanPlayerRenameItems(event.getPlayer());
     }
 
@@ -214,13 +276,19 @@ public class BedMenuInputListener implements Listener {
 
         String oldName = bedData.getBedName();
         bedData.setBedName(input);
-        savePlayerBedsData(player, playerBedsData);
-        AuditLog.logPlayerRename(player, prompt.bedUuid(), bedData, oldName, input);
-        player.sendMessage(plugin.renameSuccessMessage(bedData.getRespawnPointType()));
+        if (savePlayerBedsData(player, playerBedsData)) {
+            AuditLog.logPlayerRename(player, prompt.bedUuid(), bedData, oldName, input);
+            player.sendMessage(plugin.renameSuccessMessage(bedData.getRespawnPointType()));
+        } else {
+            sendStorageFailure(player);
+        }
         RespawnMenuHandler.openManageMenu(player, prompt.returnPage());
     }
 
     private static void handleAdminRenameInput(Player admin, RenamePrompt prompt, String input) {
+        if (!canRename(admin, prompt)) {
+            return;
+        }
         OfflinePlayer owner = Bukkit.getOfflinePlayer(prompt.ownerId());
         PlayerBedsData playerBedsData = loadPlayerBedsData(owner);
         if (playerBedsData == null || playerBedsData.getPlayerBedData() == null) {
@@ -238,11 +306,17 @@ public class BedMenuInputListener implements Listener {
             return;
         }
 
+        if (!canRename(admin, prompt)) {
+            return;
+        }
         String oldName = bedData.getBedName();
         bedData.setBedName(input);
-        savePlayerBedsData(owner, playerBedsData);
-        AuditLog.logAdminRename(admin, owner, prompt.bedUuid(), bedData, oldName, input);
-        admin.sendMessage(ChatColor.YELLOW + plugin.renameSuccessMessage(bedData.getRespawnPointType()));
+        if (savePlayerBedsData(owner, playerBedsData)) {
+            AuditLog.logAdminRename(admin, owner, prompt.bedUuid(), bedData, oldName, input);
+            admin.sendMessage(ChatColor.YELLOW + plugin.renameSuccessMessage(bedData.getRespawnPointType()));
+        } else {
+            sendStorageFailure(admin);
+        }
         AdminBedsMenuHandler.openActionMenu(admin, prompt.ownerId(), prompt.returnPage(), prompt.bedUuid());
     }
 
@@ -260,10 +334,18 @@ public class BedMenuInputListener implements Listener {
                 .title(MenuItems.text(plugin.message("rename-anvil-title", "Rename respawn point")))
                 .checkReachable(false)
                 .build(player);
+        RenamePrompt anvilPrompt = new RenamePrompt(prompt.ownerId(), prompt.bedUuid(), prompt.returnPage(),
+                prompt.currentName(), view);
+        RENAME_PROMPTS.put(player.getUniqueId(), anvilPrompt);
         player.openInventory(view);
         if (player.getOpenInventory() != view) {
-            RENAME_PROMPTS.remove(player.getUniqueId());
-            reopenPromptMenu(player, prompt);
+            if (isCurrentPrompt(player, anvilPrompt)) {
+                RENAME_PROMPTS.remove(player.getUniqueId());
+                reopenPromptMenu(player, anvilPrompt);
+            }
+            return;
+        }
+        if (!isCurrentPrompt(player, anvilPrompt) || !canRename(player, anvilPrompt)) {
             return;
         }
 
@@ -316,6 +398,11 @@ public class BedMenuInputListener implements Listener {
         return player;
     }
 
+    private static RenamePrompt getAnvilPrompt(Player player, InventoryView view) {
+        RenamePrompt prompt = RENAME_PROMPTS.get(player.getUniqueId());
+        return prompt != null && prompt.anvilView() == view ? prompt : null;
+    }
+
     private static String normalizeCurrentName(String currentName) {
         String stripped = ChatColor.stripColor(currentName);
         if (stripped != null && !stripped.isBlank()) {
@@ -355,13 +442,13 @@ public class BedMenuInputListener implements Listener {
                         .has(PluginKeys.renameAnvilItem(), PersistentDataType.BOOLEAN);
     }
 
-    private record RenamePrompt(UUID ownerId, String bedUuid, int returnPage, String currentName) {
+    private record RenamePrompt(UUID ownerId, String bedUuid, int returnPage, String currentName, AnvilView anvilView) {
         static RenamePrompt player(String bedUuid, int returnPage, String currentName) {
-            return new RenamePrompt(null, bedUuid, returnPage, normalizeCurrentName(currentName));
+            return new RenamePrompt(null, bedUuid, returnPage, normalizeCurrentName(currentName), null);
         }
 
         static RenamePrompt admin(UUID ownerId, String bedUuid, int returnPage, String currentName) {
-            return new RenamePrompt(ownerId, bedUuid, returnPage, normalizeCurrentName(currentName));
+            return new RenamePrompt(ownerId, bedUuid, returnPage, normalizeCurrentName(currentName), null);
         }
 
         boolean isAdminPrompt() {

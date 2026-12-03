@@ -39,22 +39,30 @@ public final class BedBlockStore implements AutoCloseable {
         }
     }
 
-    public String getUuid(Block bedHead) {
-        return getUuid(bedHead.getWorld().key(), bedHead.getX(), bedHead.getY(), bedHead.getZ());
+    String readUuid(Block bedHead) throws SQLException {
+        return readUuid(bedHead.getWorld().key(), bedHead.getX(), bedHead.getY(), bedHead.getZ());
     }
 
-    public String getOrCreateUuid(Block bedHead, String generatedUuid) {
+    String getOrCreateUuid(Block bedHead, String generatedUuid) throws SQLException {
         Key world = bedHead.getWorld().key();
         int x = bedHead.getX();
         int y = bedHead.getY();
         int z = bedHead.getZ();
-        bind(world, x, y, z, generatedUuid);
-        return getUuid(world, x, y, z);
+        insert(world, x, y, z, generatedUuid);
+        return readUuid(world, x, y, z);
     }
 
     // The data fixer may call this from a chunk worker. Keep the statement small,
     // persist before conversion finishes, and never access the world under the database lock.
     public synchronized void bind(Key world, int x, int y, int z, String uuid) {
+        try {
+            insert(world, x, y, z, uuid);
+        } catch (SQLException exception) {
+            throw new IllegalStateException("Could not store bed UUID " + uuid + " in " + world, exception);
+        }
+    }
+
+    private synchronized void insert(Key world, int x, int y, int z, String uuid) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("""
                 INSERT INTO bed_blocks (world_key, x, y, z, bed_uuid) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT DO NOTHING
@@ -62,12 +70,10 @@ public final class BedBlockStore implements AutoCloseable {
             setPosition(statement, world, x, y, z);
             statement.setString(5, uuid);
             statement.executeUpdate();
-        } catch (SQLException exception) {
-            throw new IllegalStateException("Could not store bed UUID " + uuid + " in " + world, exception);
         }
     }
 
-    private synchronized String getUuid(Key world, int x, int y, int z) {
+    private synchronized String readUuid(Key world, int x, int y, int z) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("""
                 SELECT bed_uuid FROM bed_blocks WHERE world_key = ? AND x = ? AND y = ? AND z = ?
                 """)) {
@@ -75,17 +81,6 @@ public final class BedBlockStore implements AutoCloseable {
             try (var rows = statement.executeQuery()) {
                 return rows.next() ? rows.getString(1) : null;
             }
-        } catch (SQLException exception) {
-            throw new IllegalStateException("Could not read bed UUID in " + world, exception);
-        }
-    }
-
-    public synchronized void clear(String uuid) {
-        try (PreparedStatement statement = connection.prepareStatement("DELETE FROM bed_blocks WHERE bed_uuid = ?")) {
-            statement.setString(1, uuid);
-            statement.executeUpdate();
-        } catch (SQLException exception) {
-            throw new IllegalStateException("Could not clear bed UUID " + uuid, exception);
         }
     }
 

@@ -13,6 +13,7 @@ public final class AdminBedsMenuHolder implements InventoryHolder {
     private final UUID ownerId;
     private final String bedUuid;
     private Inventory inventory;
+    private boolean valid = true;
 
     public AdminBedsMenuHolder(UUID viewerId, ViewType viewType, int page, int contextPage, UUID ownerId,
             String bedUuid) {
@@ -50,6 +51,14 @@ public final class AdminBedsMenuHolder implements InventoryHolder {
 
     public void setInventory(Inventory inventory) {
         this.inventory = inventory;
+    }
+
+    public boolean isValid() {
+        return valid;
+    }
+
+    public void invalidate() {
+        valid = false;
     }
 
     @Override

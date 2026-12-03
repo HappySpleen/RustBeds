@@ -162,6 +162,38 @@ public class BedData implements Serializable {
                 bedCooldown, primary, sharedByName);
     }
 
+    void validateForStorage() {
+        Material material = getBedMaterial();
+        boolean validMaterial = material != null && (isRespawnAnchor()
+                ? material == Material.RESPAWN_ANCHOR
+                : !material.isLegacy() && material.name().endsWith("_BED"));
+        if (!validMaterial) {
+            throw new IllegalArgumentException("Missing or invalid respawn point material");
+        }
+        String world = getBedWorld();
+        if (world == null || world.isBlank()) {
+            throw new IllegalArgumentException("Missing respawn point world");
+        }
+        validateCoordinates(getBedCoords(), "block");
+        validateCoordinates(getBedSpawnCoords(), "spawn");
+    }
+
+    private static void validateCoordinates(String location, String field) {
+        String[] coordinates = location == null ? new String[0] : location.split(":", -1);
+        if (coordinates.length != 3) {
+            throw new IllegalArgumentException("Expected three " + field + " coordinates");
+        }
+        for (String coordinate : coordinates) {
+            try {
+                if (!Double.isFinite(Double.parseDouble(coordinate))) {
+                    throw new IllegalArgumentException("Non-finite " + field + " coordinate");
+                }
+            } catch (NumberFormatException exception) {
+                throw new IllegalArgumentException("Invalid " + field + " coordinate", exception);
+            }
+        }
+    }
+
     private Location locationFromString(String locationString) {
         World world = Bukkit.getWorld(bedWorld);
         if (world == null) {

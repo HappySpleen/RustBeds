@@ -2,7 +2,6 @@ package me.happy.rustbeds.utils;
 
 import me.happy.rustbeds.RustBeds;
 import me.happy.rustbeds.models.BedData;
-import me.happy.rustbeds.models.PlayerBedsData;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
@@ -13,115 +12,63 @@ import org.bukkit.block.data.type.RespawnAnchor;
 import org.bukkit.entity.Player;
 import org.bukkit.permissions.PermissionAttachmentInfo;
 
-import java.util.HashMap;
+import java.sql.SQLException;
 import java.util.UUID;
+import java.util.logging.Level;
 
 public class BedsUtils {
     static RustBeds plugin = RustBeds.getInstance();
 
-    public static BedData removePlayerBed(String bedUUID, Player p) {
-        return p == null ? null : removePlayerBed(bedUUID, p.getUniqueId(), true);
+    public static BedData removePlayerBed(String uuid, OfflinePlayer player) throws SQLException {
+        return player == null ? null : plugin.getPlayerBedStore().removePlayerBed(player.getUniqueId(), uuid);
     }
 
-    public static BedData removePlayerBed(String bedUUID, Player p, boolean clearBlockUuid) {
-        return p == null ? null : removePlayerBed(bedUUID, p.getUniqueId(), clearBlockUuid);
+    public enum Presence {
+        PRESENT,
+        ABSENT,
+        UNVERIFIABLE
     }
 
-    public static BedData removePlayerBed(String bedUUID, OfflinePlayer player) {
-        return player == null ? null : removePlayerBed(bedUUID, player.getUniqueId(), true);
+    public static Presence checksIfBedExists(BedData savedPoint, String uuid) {
+        // Loading a chunk during a quota check can run the legacy bed data fixer.
+        return verifyRespawnPoint(savedPoint, uuid, false);
     }
 
-    public static BedData removePlayerBed(String bedUUID, OfflinePlayer player, boolean clearBlockUuid) {
-        return player == null ? null : removePlayerBed(bedUUID, player.getUniqueId(), clearBlockUuid);
+    public static Presence verifyRespawnPoint(BedData savedPoint, String uuid) {
+        return verifyRespawnPoint(savedPoint, uuid, true);
     }
 
-    public static BedData removePlayerBed(String bedUUID, UUID playerId) {
-        return removePlayerBed(bedUUID, playerId, true);
-    }
-
-    public static BedData removePlayerBed(String bedUUID, UUID playerId, boolean clearBlockUuid) {
-        if (playerId == null) {
-            return null;
+    private static Presence verifyRespawnPoint(BedData savedPoint, String uuid, boolean loadChunks) {
+        Location location = savedPoint.getBedLocation();
+        if (location == null || location.getWorld() == null) {
+            return Presence.UNVERIFIABLE;
         }
 
-        PlayerBedsData playerBedsData = PlayerUtils.loadPlayerBedsData(playerId);
-        if (playerBedsData == null || playerBedsData.getPlayerBedData() == null) {
-            return null;
+        World world = location.getWorld();
+        if (!loadChunks && !world.isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)) {
+            return Presence.UNVERIFIABLE;
+        }
+        Block block = world.getBlockAt(location);
+        if (!savedPoint.isRespawnAnchor() && !loadChunks
+                && block.getBlockData() instanceof Bed bed && bed.getPart() == Bed.Part.FOOT
+                && !world.isChunkLoaded((block.getX() + bed.getFacing().getModX()) >> 4,
+                        (block.getZ() + bed.getFacing().getModZ()) >> 4)) {
+            return Presence.UNVERIFIABLE;
         }
 
-        HashMap<String, BedData> beds = playerBedsData.getPlayerBedData();
-        if (!beds.containsKey(bedUUID)) {
-            return null;
+        Block point = savedPoint.isRespawnAnchor()
+                ? (block.getType() == Material.RESPAWN_ANCHOR ? block : null)
+                : checkIfIsBed(block);
+        if (point == null) {
+            return Presence.ABSENT;
         }
 
-        BedData bedData = beds.get(bedUUID);
-        playerBedsData.removeBed(bedUUID);
-        PlayerUtils.savePlayerBedsData(playerId, playerBedsData);
-
-        if (clearBlockUuid && !hasAnyRemainingOwner(bedUUID, playerId)) {
-            clearRespawnPointUuid(bedData, bedUUID);
+        try {
+            return uuid.equalsIgnoreCase(readRespawnPointUuid(point)) ? Presence.PRESENT : Presence.ABSENT;
+        } catch (SQLException exception) {
+            plugin.getLogger().log(Level.FINE, "Could not verify respawn point " + uuid, exception);
+            return Presence.UNVERIFIABLE;
         }
-
-        return bedData;
-    }
-
-    public static boolean checksIfBedExists(Location locBed, Player p, String bedUUID) {
-        BedData savedRespawnPoint = null;
-        PlayerBedsData playerBedsData = PlayerUtils.loadPlayerBedsData(p);
-        if (playerBedsData != null && playerBedsData.getPlayerBedData() != null) {
-            savedRespawnPoint = playerBedsData.getPlayerBedData().get(bedUUID);
-        }
-
-        if (savedRespawnPoint == null || !isRegisteredRespawnPointPresent(savedRespawnPoint, bedUUID)) {
-            removePlayerBed(bedUUID, p, false);
-            return false;
-        }
-        return true;
-    }
-
-    public static boolean isRegisteredRespawnPointPresent(BedData savedRespawnPoint, String uuid) {
-        if (savedRespawnPoint == null) {
-            return false;
-        }
-
-        Location blockLocation = savedRespawnPoint.getBedLocation();
-        if (blockLocation == null || blockLocation.getWorld() == null) {
-            return false;
-        }
-
-        if (savedRespawnPoint.isRespawnAnchor()) {
-            return isRegisteredAnchorPresent(blockLocation, uuid);
-        }
-
-        return isRegisteredBedPresent(blockLocation, uuid);
-    }
-
-    public static boolean isRegisteredBedPresent(Location locBed, String bedUUID) {
-        World world = locBed.getWorld();
-        if (world == null) {
-            return false;
-        }
-
-        Block bed = checkIfIsBed(world.getBlockAt(locBed));
-        if (bed == null) {
-            return false;
-        }
-
-        String uuid = plugin.getBedBlockStore().getUuid(bed);
-        return uuid != null && uuid.equalsIgnoreCase(bedUUID);
-    }
-
-    public static boolean isRegisteredAnchorPresent(Location anchorLocation, String anchorUUID) {
-        if (anchorLocation == null || anchorLocation.getWorld() == null) {
-            return false;
-        }
-
-        Block anchor = anchorLocation.getWorld().getBlockAt(anchorLocation);
-        if (anchor.getType() != Material.RESPAWN_ANCHOR) {
-            return false;
-        }
-
-        return plugin.getRespawnAnchorStore().isAnchorRegistered(anchor.getLocation(), anchorUUID);
     }
 
     public static Block checkIfIsBed(Block block) {
@@ -154,36 +101,32 @@ public class BedsUtils {
         return block.getBlockData() instanceof RespawnAnchor ? block : null;
     }
 
-    public static String getOrCreateRespawnPointUuid(Block block, String generatedUuid) {
-        Block normalizedBlock = checkIfIsRespawnPoint(block);
-        if (normalizedBlock == null) {
-            return null;
+    static String getOrCreateRespawnPointUuid(Block point, String generatedUuid) throws SQLException {
+        if (point.getType() == Material.RESPAWN_ANCHOR) {
+            return plugin.getRespawnAnchorStore().getOrCreateAnchorUuid(point.getLocation(), generatedUuid);
         }
-
-        if (normalizedBlock.getType() == Material.RESPAWN_ANCHOR) {
-            String existingUuid = plugin.getRespawnAnchorStore().getAnchorUuid(normalizedBlock.getLocation());
-            if (existingUuid != null && !existingUuid.isBlank()) {
-                return existingUuid;
-            }
-
-            plugin.getRespawnAnchorStore().bindAnchor(generatedUuid, normalizedBlock.getLocation());
-            return generatedUuid;
-        }
-
-        return plugin.getBedBlockStore().getOrCreateUuid(normalizedBlock, generatedUuid);
+        return plugin.getBedBlockStore().getOrCreateUuid(point, generatedUuid);
     }
 
     public static String getRespawnPointUuid(Block block) {
-        Block normalizedBlock = checkIfIsRespawnPoint(block);
-        if (normalizedBlock == null) {
+        Block point = checkIfIsRespawnPoint(block);
+        if (point == null) {
             return null;
         }
-
-        if (normalizedBlock.getType() == Material.RESPAWN_ANCHOR) {
-            return plugin.getRespawnAnchorStore().getAnchorUuid(normalizedBlock.getLocation());
+        try {
+            return readRespawnPointUuid(point);
+        } catch (SQLException exception) {
+            plugin.getLogger().log(Level.WARNING, "Could not read respawn point UUID at " + point.getLocation(),
+                    exception);
+            return null;
         }
+    }
 
-        return plugin.getBedBlockStore().getUuid(normalizedBlock);
+    static String readRespawnPointUuid(Block point) throws SQLException {
+        if (point.getType() == Material.RESPAWN_ANCHOR) {
+            return plugin.getRespawnAnchorStore().readAnchorUuid(point.getLocation());
+        }
+        return plugin.getBedBlockStore().readUuid(point);
     }
 
     public static int getRespawnAnchorCharges(BedData savedRespawnPoint) {
@@ -222,7 +165,7 @@ public class BedsUtils {
         return respawnAnchor.getMaximumCharges();
     }
 
-    public static boolean consumeRespawnAnchorCharge(BedData savedRespawnPoint) {
+    public static boolean consumeRespawnAnchorCharge(BedData savedRespawnPoint, String uuid) {
         if (savedRespawnPoint == null || !savedRespawnPoint.isRespawnAnchor()) {
             return false;
         }
@@ -236,7 +179,7 @@ public class BedsUtils {
         if (!(anchorBlock.getBlockData() instanceof RespawnAnchor respawnAnchor)) {
             return false;
         }
-        if (!plugin.getRespawnAnchorStore().isAnchorRegistered(anchorBlock.getLocation(), getRespawnPointUuid(anchorBlock))) {
+        if (!uuid.equalsIgnoreCase(getRespawnPointUuid(anchorBlock))) {
             return false;
         }
         if (respawnAnchor.getCharges() <= 0) {
@@ -281,8 +224,6 @@ public class BedsUtils {
         }
         if (maxBeds > 53) {
             plugin.getLogger().warning("Max bed count cant be over 53! Value defaulted to 53.");
-            plugin.getConfig().set("max-beds", 53);
-            plugin.saveConfig();
             maxBeds = 53;
         }
         if (maxBedsByPerms > 0) {
@@ -301,19 +242,4 @@ public class BedsUtils {
         return null;
     }
 
-    private static boolean hasAnyRemainingOwner(String bedUUID, UUID removedPlayerId) {
-        if (removedPlayerId == null) {
-            return plugin.getPlayerBedStore().hasAnyKnownOwner(bedUUID);
-        }
-
-        return plugin.getPlayerBedStore().hasOwnerOtherThan(bedUUID, removedPlayerId);
-    }
-
-    private static void clearRespawnPointUuid(BedData bedData, String uuid) {
-        if (bedData.isRespawnAnchor()) {
-            plugin.getRespawnAnchorStore().clearAnchor(uuid);
-        } else {
-            plugin.getBedBlockStore().clear(uuid);
-        }
-    }
 }

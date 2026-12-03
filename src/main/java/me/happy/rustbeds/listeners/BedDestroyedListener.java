@@ -17,15 +17,16 @@ import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 
+import java.sql.SQLException;
 import java.util.Collection;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 import static me.happy.rustbeds.utils.BedsUtils.checkIfIsBed;
 import static me.happy.rustbeds.utils.BedsUtils.checkIfIsRespawnPoint;
 import static me.happy.rustbeds.utils.BedsUtils.getRespawnPointUuid;
-import static me.happy.rustbeds.utils.BedsUtils.removePlayerBed;
 
 public class BedDestroyedListener implements Listener {
     private final RustBeds plugin;
@@ -80,29 +81,24 @@ public class BedDestroyedListener implements Listener {
     }
 
     private void notifyOwners(Block bed, String bedUuid) {
-        Set<UUID> owners = new LinkedHashSet<>(plugin.getPlayerBedStore().getOwners(bedUuid));
-        for (UUID ownerId : owners) {
+        Map<UUID, BedData> removed;
+        try {
+            removed = plugin.getPlayerBedStore().removeDestroyedPoint(bedUuid, bed.getType() == Material.RESPAWN_ANCHOR);
+        } catch (SQLException exception) {
+            plugin.getLogger().warning("Could not remove destroyed respawn point " + bedUuid + ": "
+                    + exception.getMessage());
+            return;
+        }
+
+        for (var entry : removed.entrySet()) {
+            UUID ownerId = entry.getKey();
+            String message = buildDestroyedMessage(entry.getValue(), bed.getLocation());
             Player owner = Bukkit.getPlayer(ownerId);
             if (owner == null) {
-                BedData removedBed = plugin.getPlayerBedStore().removePlayerBed(ownerId, bedUuid);
-                if (removedBed != null) {
-                    plugin.getPlayerBedStore().queuePendingMessage(ownerId,
-                            buildDestroyedMessage(removedBed, bed.getLocation()));
-                }
-                continue;
+                plugin.getPlayerBedStore().queuePendingMessage(ownerId, message);
+            } else {
+                owner.sendMessage(message);
             }
-
-            BedData removedBed = removePlayerBed(bedUuid, owner, false);
-            if (removedBed != null) {
-                owner.sendMessage(buildDestroyedMessage(removedBed, bed.getLocation()));
-            }
-        }
-        plugin.getPlayerBedStore().deleteShareInvitesForBed(bedUuid);
-
-        if (bed.getType() == Material.RESPAWN_ANCHOR) {
-            plugin.getRespawnAnchorStore().clearAnchor(bed.getLocation());
-        } else {
-            plugin.getBedBlockStore().clear(bedUuid);
         }
     }
 

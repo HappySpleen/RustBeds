@@ -28,6 +28,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
@@ -51,15 +52,21 @@ public final class BedrockMenus {
 
     public boolean open(Player player, Inventory inventory, String title, int informationSlot, Object menu,
             IntFunction<BedData> pointAtSlot, IntConsumer onSelect, Runnable onClose) {
-        Forms available = availableForms();
-        return available != null
-                && available.open(player, inventory, title, informationSlot, menu, pointAtSlot, onSelect, onClose);
+        return open(player, inventory, title, informationSlot, menu, pointAtSlot, () -> true, onSelect, onClose);
     }
 
-    public boolean rename(Player player, String title, String label, String currentName, Consumer<String> onSubmit,
-            Runnable onClose) {
+    public boolean open(Player player, Inventory inventory, String title, int informationSlot, Object menu,
+            IntFunction<BedData> pointAtSlot, BooleanSupplier canRespond, IntConsumer onSelect, Runnable onClose) {
         Forms available = availableForms();
-        return available != null && available.rename(player, title, label, currentName, onSubmit, onClose);
+        return available != null
+                && available.open(player, inventory, title, informationSlot, menu, pointAtSlot,
+                        canRespond, onSelect, onClose);
+    }
+
+    public boolean rename(Player player, String title, String label, String currentName, Object prompt,
+            Consumer<String> onSubmit, Runnable onClose) {
+        Forms available = availableForms();
+        return available != null && available.rename(player, title, label, currentName, prompt, onSubmit, onClose);
     }
 
     public void close(UUID playerId, Object menu) {
@@ -137,7 +144,7 @@ public final class BedrockMenus {
         }
 
         private boolean open(Player player, Inventory inventory, String title, int informationSlot, Object menu,
-                IntFunction<BedData> pointAtSlot, IntConsumer onSelect, Runnable onClose) {
+                IntFunction<BedData> pointAtSlot, BooleanSupplier canRespond, IntConsumer onSelect, Runnable onClose) {
             BedrockFormTransport client = BedrockFormTransport.find(player.getUniqueId());
             if (client == null) {
                 return false;
@@ -152,7 +159,8 @@ public final class BedrockMenus {
             String manageHint = ChatColor.stripColor(plugin.message("manage-menu-click-manage", "Click to manage this bed."));
             String respawnHint = ChatColor.stripColor(plugin.message("respawn-menu-click-respawn",
                     "Left-click to respawn here."));
-            Runnable reopen = () -> open(player, inventory, title, informationSlot, menu, pointAtSlot, onSelect, onClose);
+            Runnable reopen = () -> open(player, inventory, title, informationSlot, menu, pointAtSlot,
+                    canRespond, onSelect, onClose);
             // These inventories supply the existing menu text and slot identities without opening a container.
             for (int slot = 0; slot < inventory.getSize(); slot++) {
                 ItemStack item = inventory.getItem(slot);
@@ -174,7 +182,7 @@ public final class BedrockMenus {
                 if (slot == informationSlot && point != null) {
                     PointDetails preview = new PointDetails(name, lore, point);
                     buttons.add(new Button(name + buttonSubtitle(lore, false), image,
-                            () -> showDetails(player, client, menu, detailsTitle, List.of(preview), reopen)));
+                            () -> showDetails(player, client, menu, detailsTitle, List.of(preview), canRespond, reopen)));
                     continue;
                 }
                 if (slot == informationSlot || item.getType() == Material.GRAY_DYE) {
@@ -193,15 +201,15 @@ public final class BedrockMenus {
 
             if (!pointDetails.isEmpty()) {
                 buttons.add(new Button(detailsTitle,
-                        () -> showDetails(player, client, menu, detailsTitle, pointDetails, reopen)));
+                        () -> showDetails(player, client, menu, detailsTitle, pointDetails, canRespond, reopen)));
             }
 
-            showChoices(player, client, menu, title, String.join("\n\n", information), buttons, onClose);
+            showChoices(player, client, menu, title, String.join("\n\n", information), buttons, canRespond, onClose);
             return true;
         }
 
         private void showDetails(Player player, BedrockFormTransport client, Object menu, String title,
-                List<PointDetails> details, Runnable onBack) {
+                List<PointDetails> details, BooleanSupplier canRespond, Runnable onBack) {
             boolean useLayoutPack = plugin.getConfig().getBoolean("bedrock-details-layout-pack");
             List<Button> rows = new ArrayList<>();
             List<String> text = new ArrayList<>();
@@ -214,7 +222,7 @@ public final class BedrockMenus {
                     text.add(description);
                 }
             }
-            showChoices(player, client, menu, title, String.join("\n\n", text), rows, onBack);
+            showChoices(player, client, menu, title, String.join("\n\n", text), rows, canRespond, onBack);
         }
 
         private String pointDescription(PointDetails point, PointAppearance appearance) {
@@ -240,22 +248,22 @@ public final class BedrockMenus {
         }
 
         private void showChoices(Player player, BedrockFormTransport client, Object menu,
-                String title, String content, List<Button> buttons, Runnable onClose) {
-            OpenForm pending = new OpenForm(menu, client);
+                String title, String content, List<Button> buttons, BooleanSupplier canRespond, Runnable onClose) {
+            OpenForm pending = new OpenForm(menu, client, canRespond);
             show(player.getUniqueId(), pending, () -> client.sendChoices(title, content, buttons, button -> {
                 Runnable action = button >= 0 && button < buttons.size() ? buttons.get(button).action() : onClose;
                 complete(player, pending, action);
             }, () -> complete(player, pending, onClose)), onClose);
         }
 
-        private boolean rename(Player player, String title, String label, String currentName, Consumer<String> onSubmit,
-                Runnable onClose) {
+        private boolean rename(Player player, String title, String label, String currentName, Object prompt,
+                Consumer<String> onSubmit, Runnable onClose) {
             BedrockFormTransport client = BedrockFormTransport.find(player.getUniqueId());
             if (client == null) {
                 return false;
             }
 
-            OpenForm pending = new OpenForm(null, client);
+            OpenForm pending = new OpenForm(prompt, client, () -> true);
             show(player.getUniqueId(), pending, () -> client.sendRename(title, label, currentName,
                     name -> complete(player, pending, () -> onSubmit.accept(name)),
                     () -> complete(player, pending, onClose)), onClose);
@@ -287,7 +295,9 @@ public final class BedrockMenus {
                 logFormFailure(pending.client(), e);
             }
             openForms.remove(playerId);
-            onClose.run();
+            if (pending.canRespond().getAsBoolean()) {
+                onClose.run();
+            }
         }
 
         private void closeForm(BedrockFormTransport client) {
@@ -314,7 +324,9 @@ public final class BedrockMenus {
                 UUID playerId = player.getUniqueId();
                 if (openForms.get(playerId) == pending && player.isOnline()) {
                     openForms.remove(playerId);
-                    action.run();
+                    if (pending.canRespond().getAsBoolean()) {
+                        action.run();
+                    }
                 }
             });
         }
@@ -351,7 +363,7 @@ public final class BedrockMenus {
             boolean run() throws ReflectiveOperationException;
         }
 
-        private record OpenForm(Object menu, BedrockFormTransport client) {
+        private record OpenForm(Object menu, BedrockFormTransport client, BooleanSupplier canRespond) {
         }
 
         private record PointDetails(String name, List<String> lore, BedData data) {

@@ -4,9 +4,12 @@ import me.happy.rustbeds.RustBeds;
 import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.PlayerBedsData;
 import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.World;
+import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
@@ -14,11 +17,17 @@ import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.util.Vector;
 
+import java.sql.SQLException;
 import java.util.Comparator;
 import java.util.Map;
 import java.util.UUID;
+import java.util.logging.Level;
 
+import static me.happy.rustbeds.utils.BedsUtils.checkIfIsRespawnPoint;
 import static me.happy.rustbeds.utils.BedsUtils.checksIfBedExists;
+import static me.happy.rustbeds.utils.BedsUtils.getMaxNumberOfBeds;
+import static me.happy.rustbeds.utils.BedsUtils.getOrCreateRespawnPointUuid;
+import static me.happy.rustbeds.utils.BedsUtils.readRespawnPointUuid;
 
 public class PlayerUtils {
 
@@ -162,35 +171,42 @@ public class PlayerUtils {
         return playerBedsData;
     }
 
-    public static void savePlayerBedsData(Player p, PlayerBedsData playerBedsData) {
-        savePlayerBedsData(p.getUniqueId(), playerBedsData);
+    public static boolean savePlayerBedsData(Player p, PlayerBedsData playerBedsData) {
+        return savePlayerBedsData(p.getUniqueId(), playerBedsData);
     }
 
-    public static void savePlayerBedsData(OfflinePlayer player, PlayerBedsData playerBedsData) {
-        if (player == null) {
-            return;
-        }
-
-        savePlayerBedsData(player.getUniqueId(), playerBedsData);
+    public static boolean savePlayerBedsData(OfflinePlayer player, PlayerBedsData playerBedsData) {
+        return player != null && savePlayerBedsData(player.getUniqueId(), playerBedsData);
     }
 
-    public static void savePlayerBedsData(UUID playerId, PlayerBedsData playerBedsData) {
-        if (playerId == null) {
-            return;
-        }
-
-        plugin.getPlayerBedStore().savePlayerBeds(playerId, playerBedsData);
+    public static boolean savePlayerBedsData(UUID playerId, PlayerBedsData playerBedsData) {
+        return playerId != null && plugin.getPlayerBedStore().savePlayerBeds(playerId, playerBedsData);
     }
 
-    public static Integer getPlayerBedsCount(Player p) {
-        PlayerBedsData playerBedsData = loadPlayerBedsData(p);
-        if (playerBedsData == null || playerBedsData.getPlayerBedData() == null) {
-            return 0;
-        }
+    public static void sendStorageFailure(Player player) {
+        player.sendMessage(ChatColor.RED + plugin.message("respawn-point-storage-failed",
+                "Could not save the respawn point change. Please try again."));
+    }
 
-        World world = getPlayerRespawnLoc(p).getWorld();
-        String worldName = world == null ? null : world.getName();
+    public static void sendStorageFailure(Player player, SQLException exception) {
+        plugin.getLogger().warning("Respawn point storage operation failed for " + player.getUniqueId() + ": "
+                + exception.getMessage());
+        sendStorageFailure(player);
+    }
+
+    public static void sendLegacyImportFailure(Player player) {
+        player.sendMessage(ChatColor.RED + plugin.message("respawn-point-legacy-import-failed",
+                "Could not import your older respawn points. Contact a server administrator."));
+    }
+
+    public static int getPlayerBedsCount(Player player) throws SQLException {
+        return getPlayerBedsCount(player, plugin.getPlayerBedStore().readPlayerBeds(player.getUniqueId()));
+    }
+
+    private static int getPlayerBedsCount(Player player, PlayerBedsData playerBedsData) {
         boolean linkWorlds = plugin.getConfig().getBoolean("link-worlds");
+        World world = linkWorlds ? null : getPlayerRespawnLoc(player).getWorld();
+        String worldName = world == null ? null : world.getName();
         int playerBedsCount = 0;
         for (Map.Entry<String, BedData> entry : playerBedsData.getPlayerBedData().entrySet()) {
             BedData bedData = entry.getValue();
@@ -198,11 +214,62 @@ public class PlayerUtils {
                 continue;
             }
 
-            if (checksIfBedExists(bedData.getBedLocation(), p, entry.getKey())) {
+            if (checksIfBedExists(bedData, entry.getKey()) != BedsUtils.Presence.ABSENT) {
                 playerBedsCount++;
             }
         }
         return playerBedsCount;
+    }
+
+    public static void registerRespawnPoint(Player player, Block block, BedData.RespawnPointType type) {
+        Block point = checkIfIsRespawnPoint(block);
+        boolean anchor = type == BedData.RespawnPointType.ANCHOR;
+        if (point == null || anchor != (point.getType() == Material.RESPAWN_ANCHOR)) {
+            return;
+        }
+
+        UUID playerId = player.getUniqueId();
+        PlayerBedStore store = plugin.getPlayerBedStore();
+        try {
+            // Startup and join handle legacy migration. Quota checks only read saved rows.
+            PlayerBedsData savedPoints = store.readPlayerBeds(playerId);
+            if (savedPoints.getPlayerBedData().isEmpty() && store.hasPendingLegacyBeds(player)) {
+                sendLegacyImportFailure(player);
+                return;
+            }
+            String uuid = readRespawnPointUuid(point);
+            if (uuid != null && savedPoints.hasBed(uuid)) {
+                return;
+            }
+            if (getPlayerBedsCount(player, savedPoints) >= getMaxNumberOfBeds(player)) {
+                player.sendMessage(ChatColor.RED + plugin.message("max-beds-message",
+                        "You have reached the maximum amount of saved beds."));
+                return;
+            }
+            if (uuid != null && plugin.getConfig().getBoolean("exclusive-bed")
+                    && store.hasOwnerOtherThan(uuid, playerId)) {
+                player.sendMessage(ChatColor.RED + plugin.message(
+                        anchor ? "anchor-already-has-owner" : "bed-already-has-owner",
+                        anchor ? "This respawn anchor already belongs to another player."
+                                : "This bed already belongs to another player."));
+                return;
+            }
+            if (uuid == null) {
+                uuid = getOrCreateRespawnPointUuid(point, UUID.randomUUID().toString());
+                if (uuid == null) {
+                    throw new SQLException("Could not assign a UUID to the respawn point");
+                }
+            }
+
+            savedPoints.setNewRespawnPoint(player, block, uuid, type);
+            store.writePlayerBeds(playerId, savedPoints);
+            String message = plugin.registrationSuccessMessage(type);
+            player.sendMessage(anchor ? ChatColor.YELLOW + message : message);
+        } catch (SQLException exception) {
+            plugin.getLogger().log(Level.WARNING, "Could not register a respawn point for " + playerId, exception);
+            player.sendMessage(ChatColor.RED + plugin.message("respawn-point-registration-unavailable",
+                    "Could not register this respawn point. Please try again later."));
+        }
     }
 
     public static String getOfflinePlayerName(OfflinePlayer player) {

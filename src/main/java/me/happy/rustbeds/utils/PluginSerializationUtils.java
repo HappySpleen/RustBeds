@@ -33,10 +33,13 @@ public final class PluginSerializationUtils {
     public static <T> T deserialize(byte[] bytes, Class<T> type) {
         try (InputStream input = new ByteArrayInputStream(bytes);
              ObjectInputStream objectInput = new LegacyPackageObjectInputStream(input)) {
-            return type.cast(objectInput.readObject());
+            Object value = objectInput.readObject();
+            if (!type.isInstance(value)) {
+                throw new IllegalArgumentException("Expected serialized " + type.getSimpleName());
+            }
+            return type.cast(value);
         } catch (IOException | ClassNotFoundException e) {
-            e.printStackTrace();
-            return null;
+            throw new IllegalArgumentException("Could not deserialize " + type.getSimpleName(), e);
         }
     }
 

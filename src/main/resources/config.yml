@@ -63,8 +63,10 @@ audit-log:
 # Backup settings for config.yml and the SQLite respawn point database.
 backups:
   config:
-    # If true, a config-version change backs up the old config.yml and replaces
-    # it with the plugin's bundled default config instead of merging old values.
+    # Require a verified backup before RustBeds replaces an existing config.yml.
+    backup-before-update: true
+    # If true, a forward config-version change replaces config.yml with
+    # bundled defaults instead of merging old values.
     fresh-on-version-change: false
   database:
     # If true, RustBeds backs up respawn-points.db once before a new plugin
@@ -79,6 +81,7 @@ backups:
 
 # If true, players can view and use saved beds from every saved world.
 # If false, they only see beds from the world they are currently respawning in.
+# With linked worlds, saved points in unloaded worlds still count toward max-beds.
 link-worlds: true
 
 # UI-only option: hides the world name from saved-bed lore in menus.

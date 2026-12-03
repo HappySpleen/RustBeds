@@ -7,6 +7,7 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
@@ -14,6 +15,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
@@ -45,21 +47,48 @@ public final class BackupManager {
 
     public boolean backupConfigBeforeVersionUpdate(File configFile, String sourceConfigVersion,
             int targetConfigVersion) {
-        if (configFile == null || !configFile.isFile()) {
+        if (configFile == null) {
             return false;
         }
+        try {
+            return backupConfigBeforeVersionUpdate(sourceConfigVersion, targetConfigVersion,
+                    Files.readAllBytes(configFile.toPath()));
+        } catch (IOException | SecurityException exception) {
+            plugin.getLogger().warning("Could not read config.yml for backup: " + exception.getMessage());
+            return false;
+        }
+    }
 
+    public boolean backupConfigBeforeVersionUpdate(String sourceConfigVersion, int targetConfigVersion,
+            byte[] previousConfig) {
         String backupName = "config-v" + sanitizeNamePart(sourceConfigVersion)
                 + "-to-v" + targetConfigVersion
                 + "-" + LocalDateTime.now().format(CONFIG_BACKUP_TIMESTAMP)
                 + ".yml";
-        BackupResult backupResult = copyBackup(configFile.toPath(), configBackupFolder(), backupName, true);
-        if (backupResult.created()) {
-            plugin.getLogger().info("Backed up config.yml before updating it to config version "
-                    + targetConfigVersion + ".");
-            logBackupLocation("Config backup", backupResult.path());
+        try {
+            Path folder = Files.createDirectories(configBackupFolder());
+            Path backup = folder.resolve(backupName);
+            if (Files.exists(backup, LinkOption.NOFOLLOW_LINKS)) {
+                backup = uniqueBackupFile(folder, backupName);
+            }
+            AtomicFileWrite.replace(backup, staged -> {
+                AtomicFileWrite.writeAndSync(staged, previousConfig);
+                verifyConfigBackup(staged, previousConfig);
+            });
+            verifyConfigBackup(backup, previousConfig);
+            plugin.getLogger().info("Backed up config.yml before replacing it.");
+            logBackupLocation("Config backup", backup);
+            return true;
+        } catch (IOException | SecurityException exception) {
+            plugin.getLogger().warning("Could not create a usable config.yml backup: " + exception.getMessage());
+            return false;
         }
-        return backupResult.isUsable();
+    }
+
+    private static void verifyConfigBackup(Path backup, byte[] previousConfig) throws IOException {
+        if (!Files.isRegularFile(backup) || !Arrays.equals(previousConfig, Files.readAllBytes(backup))) {
+            throw new IOException("Config backup could not be verified at " + backup);
+        }
     }
 
     public void runStartupDatabaseBackups() {
@@ -96,7 +125,7 @@ public final class BackupManager {
         }
 
         String backupName = "respawn-points-v" + sanitizeNamePart(pluginVersion) + ".db";
-        BackupResult backupResult = copyBackup(databaseFile, databaseBackupFolder(), backupName, false);
+        BackupResult backupResult = copyBackup(databaseFile, databaseBackupFolder(), backupName);
         if (backupResult.created()) {
             plugin.getLogger().info("Backed up respawn-points.db before opening it with RustBeds "
                     + pluginVersion + ".");
@@ -118,7 +147,7 @@ public final class BackupManager {
                 .orElse(null);
         if (lastBackupDate == null || ChronoUnit.DAYS.between(lastBackupDate, today) >= intervalDays) {
             String backupName = "respawn-points-" + today + ".db";
-            BackupResult backupResult = copyBackup(databaseFile, databaseBackupFolder(), backupName, false);
+            BackupResult backupResult = copyBackup(databaseFile, databaseBackupFolder(), backupName);
             if (backupResult.isUsable()) {
                 if (backupResult.created()) {
                     plugin.getLogger().info("Created scheduled respawn-points.db backup for " + today + ".");
@@ -200,15 +229,12 @@ public final class BackupManager {
         }
     }
 
-    private BackupResult copyBackup(Path sourceFile, Path backupFolder, String backupFileName, boolean makeUnique) {
+    private BackupResult copyBackup(Path sourceFile, Path backupFolder, String backupFileName) {
         try {
             Files.createDirectories(backupFolder);
             Path backupFile = backupFolder.resolve(backupFileName);
             if (Files.exists(backupFile)) {
-                if (!makeUnique) {
-                    return new BackupResult(BackupStatus.EXISTS, backupFile);
-                }
-                backupFile = uniqueBackupFile(backupFolder, backupFileName);
+                return new BackupResult(BackupStatus.EXISTS, backupFile);
             }
 
             Files.copy(sourceFile, backupFile, StandardCopyOption.COPY_ATTRIBUTES);
@@ -239,7 +265,7 @@ public final class BackupManager {
         do {
             candidate = backupFolder.resolve(baseName + "-" + counter + extension);
             counter++;
-        } while (Files.exists(candidate));
+        } while (Files.exists(candidate, LinkOption.NOFOLLOW_LINKS));
         return candidate;
     }
 

@@ -2,32 +2,36 @@ package me.happy.rustbeds.utils;
 
 import me.happy.rustbeds.RustBeds;
 import org.bukkit.Location;
-import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.FileConfiguration;
-import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.File;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Pattern;
 
 public class RespawnAnchorStore implements AutoCloseable {
     private static final String DATABASE_FILE_NAME = "respawn-points.db";
     private static final String LEGACY_YAML_MIGRATED_KEY = "legacy-respawn-anchor-yaml-migrated";
+    private static final Pattern LOCATION_KEY = Pattern.compile("(.+);([+-]?[0-9]+);([+-]?[0-9]+);([+-]?[0-9]+)");
 
     private final RustBeds plugin;
     private final File databaseFile;
-    private final File legacyDataFile;
+    private final Path legacyDataFile;
 
     private Connection connection;
 
     public RespawnAnchorStore(RustBeds plugin) {
         this.plugin = plugin;
         this.databaseFile = new File(plugin.getDataFolder(), DATABASE_FILE_NAME);
-        this.legacyDataFile = new File(plugin.getDataFolder(), "respawn-anchor-registry.yml");
+        this.legacyDataFile = plugin.getDataFolder().toPath().resolve("respawn-anchor-registry.yml");
         reload();
     }
 
@@ -37,94 +41,42 @@ public class RespawnAnchorStore implements AutoCloseable {
         migrateLegacyYaml();
     }
 
-    public synchronized String getAnchorUuid(Location location) {
-        String locationKey = toLocationKey(location);
-        if (locationKey == null) {
-            return null;
-        }
+    synchronized String readAnchorUuid(Location location) throws SQLException {
+        return readAnchorUuid(toLocationKey(location));
+    }
 
+    private String readAnchorUuid(String locationKey) throws SQLException {
         String sql = "SELECT anchor_uuid FROM respawn_anchors WHERE location_key = ?";
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+        try (PreparedStatement statement = registryConnection().prepareStatement(sql)) {
             statement.setString(1, locationKey);
             try (ResultSet resultSet = statement.executeQuery()) {
                 return resultSet.next() ? resultSet.getString("anchor_uuid") : null;
             }
-        } catch (SQLException exception) {
-            logSqlWarning("Could not load respawn anchor UUID for " + locationKey, exception);
+        }
+    }
+
+    synchronized String getOrCreateAnchorUuid(Location location, String generatedUuid) throws SQLException {
+        String locationKey = toLocationKey(location);
+        if (locationKey == null) {
             return null;
         }
-    }
 
-    public synchronized void bindAnchor(String uuid, Location location) {
-        if (uuid == null || uuid.isBlank()) {
-            return;
-        }
-
-        String locationKey = toLocationKey(location);
-        if (locationKey == null) {
-            return;
-        }
-
-        boolean originalAutoCommit = true;
-        try {
-            originalAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-
-            try (PreparedStatement deleteByUuid = connection.prepareStatement(
-                    "DELETE FROM respawn_anchors WHERE anchor_uuid = ? OR location_key = ?")) {
-                deleteByUuid.setString(1, uuid);
-                deleteByUuid.setString(2, locationKey);
-                deleteByUuid.executeUpdate();
-            }
-
-            try (PreparedStatement insertStatement = connection.prepareStatement(
-                    "INSERT INTO respawn_anchors (anchor_uuid, location_key) VALUES (?, ?)")) {
-                insertStatement.setString(1, uuid);
-                insertStatement.setString(2, locationKey);
-                insertStatement.executeUpdate();
-            }
-
-            connection.commit();
-        } catch (SQLException exception) {
-            rollbackQuietly();
-            logSqlWarning("Could not bind respawn anchor " + uuid + " to " + locationKey, exception);
-        } finally {
-            resetAutoCommitQuietly(originalAutoCommit);
-        }
-    }
-
-    public synchronized boolean isAnchorRegistered(Location location, String uuid) {
-        String storedUuid = getAnchorUuid(location);
-        return storedUuid != null && storedUuid.equalsIgnoreCase(uuid);
-    }
-
-    public synchronized void clearAnchor(String uuid) {
-        if (uuid == null || uuid.isBlank()) {
-            return;
-        }
-
-        try (PreparedStatement statement = connection.prepareStatement(
-                "DELETE FROM respawn_anchors WHERE anchor_uuid = ?")) {
-            statement.setString(1, uuid);
+        try (PreparedStatement statement = registryConnection().prepareStatement("""
+                INSERT INTO respawn_anchors (anchor_uuid, location_key) VALUES (?, ?)
+                ON CONFLICT DO NOTHING
+                """)) {
+            statement.setString(1, generatedUuid);
+            statement.setString(2, locationKey);
             statement.executeUpdate();
-        } catch (SQLException exception) {
-            logSqlWarning("Could not clear respawn anchor " + uuid, exception);
         }
+        return readAnchorUuid(locationKey);
     }
 
-    public synchronized void clearAnchor(Location location) {
-        String locationKey = toLocationKey(location);
-        if (locationKey == null) {
-            return;
+    private Connection registryConnection() throws SQLException {
+        if (connection == null) {
+            throw new SQLException("Respawn anchor registry is closed");
         }
-
-        try (PreparedStatement statement = connection.prepareStatement(
-                "DELETE FROM respawn_anchors WHERE location_key = ?")) {
-            statement.setString(1, locationKey);
-            statement.executeUpdate();
-        } catch (SQLException exception) {
-            logSqlWarning("Could not clear respawn anchor at " + locationKey, exception);
-        }
+        return connection;
     }
 
     private String toLocationKey(Location location) {
@@ -140,16 +92,15 @@ public class RespawnAnchorStore implements AutoCloseable {
 
     @Override
     public synchronized void close() {
-        if (connection == null) {
+        Connection db = connection;
+        connection = null;
+        if (db == null) {
             return;
         }
-
         try {
-            connection.close();
-        } catch (SQLException exception) {
-            logSqlWarning("Could not close respawn anchor database", exception);
-        } finally {
-            connection = null;
+            db.close();
+        } catch (SQLException | RuntimeException exception) {
+            plugin.getLogger().warning("Could not close respawn anchor database: " + exception.getMessage());
         }
     }
 
@@ -191,106 +142,86 @@ public class RespawnAnchorStore implements AutoCloseable {
         }
     }
 
-    private void migrateLegacyYaml() {
-        if (isMetaFlagSet(LEGACY_YAML_MIGRATED_KEY)) {
-            return;
+    synchronized LegacyImportResult migrateLegacyYaml() {
+        try {
+            ensureConnection();
+            return LegacyYaml.migrate(registryConnection(), legacyDataFile, LEGACY_YAML_MIGRATED_KEY,
+                    this::prepareLegacyAnchors, this::close, plugin.getLogger());
+        } catch (SQLException | RuntimeException exception) {
+            plugin.getLogger().warning("Could not store legacy " + legacyDataFile.getFileName() + ": "
+                    + exception.getMessage());
+            return LegacyImportResult.STORAGE_FAILED;
         }
+    }
 
-        if (!legacyDataFile.exists()) {
-            setMetaFlag(LEGACY_YAML_MIGRATED_KEY);
-            return;
+    private SqliteTransactions.Work<LegacyImportResult> prepareLegacyAnchors(Map<?, ?> root) {
+        LegacyYaml.requireSections(root, "uuids", "locations");
+        Map<?, ?> source = LegacyYaml.section(root, "uuids");
+        if (!LegacyYaml.section(root, "locations").isEmpty() && source.isEmpty()) {
+            throw new IllegalArgumentException("Anchor locations exist without UUID mappings");
         }
+        Map<String, AnchorBinding> bindings = new LinkedHashMap<>();
+        Map<String, String> locationOwners = new HashMap<>();
+        for (var entry : source.entrySet()) {
+            String uuid = LegacyYaml.uuid(entry.getKey(), "anchor UUID");
+            String id = uuid.toLowerCase(Locale.ROOT);
+            String location = canonicalLocationKey(LegacyYaml.text(entry.getValue(), "anchor location"));
+            AnchorBinding previous = bindings.putIfAbsent(id, new AnchorBinding(uuid, location));
+            String locationOwner = locationOwners.putIfAbsent(location, id);
+            if ((previous != null && !previous.locationKey().equals(location))
+                    || (locationOwner != null && !locationOwner.equals(id))) {
+                throw new IllegalArgumentException("Conflicting legacy anchor mapping for " + uuid + " at " + location);
+            }
+        }
+        return () -> {
+            for (AnchorBinding binding : bindings.values()) {
+                importAnchor(binding);
+            }
+            return LegacyImportResult.IMPORTED;
+        };
+    }
 
-        FileConfiguration data = YamlConfiguration.loadConfiguration(legacyDataFile);
-        ConfigurationSection uuidsSection = data.getConfigurationSection("uuids");
-        if (uuidsSection != null) {
-            for (String uuid : uuidsSection.getKeys(false)) {
-                String locationKey = uuidsSection.getString(uuid);
-                if (uuid == null || uuid.isBlank() || locationKey == null || locationKey.isBlank()) {
-                    continue;
+    private void importAnchor(AnchorBinding binding) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT anchor_uuid, location_key FROM respawn_anchors
+                WHERE anchor_uuid = ? COLLATE NOCASE OR location_key = ?
+                """)) {
+            statement.setString(1, binding.uuid());
+            statement.setString(2, binding.locationKey());
+            boolean found = false;
+            try (ResultSet rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    if (!binding.uuid().equalsIgnoreCase(rows.getString("anchor_uuid"))
+                            || !binding.locationKey().equals(rows.getString("location_key"))) {
+                        throw new LegacyYaml.ConflictingMapping("Legacy anchor mapping conflicts with the registry for "
+                                + binding.uuid() + " at " + binding.locationKey());
+                    }
+                    found = true;
                 }
-
-                bindAnchorByLocationKey(uuid, locationKey);
+            }
+            if (found) {
+                return;
             }
         }
-
-        setMetaFlag(LEGACY_YAML_MIGRATED_KEY);
-    }
-
-    private void bindAnchorByLocationKey(String uuid, String locationKey) {
-        boolean originalAutoCommit = true;
-        try {
-            originalAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-
-            try (PreparedStatement deleteStatement = connection.prepareStatement(
-                    "DELETE FROM respawn_anchors WHERE anchor_uuid = ? OR location_key = ?")) {
-                deleteStatement.setString(1, uuid);
-                deleteStatement.setString(2, locationKey);
-                deleteStatement.executeUpdate();
+        try (PreparedStatement statement = connection.prepareStatement(
+                "INSERT INTO respawn_anchors (anchor_uuid, location_key) VALUES (?, ?)")) {
+            statement.setString(1, binding.uuid());
+            statement.setString(2, binding.locationKey());
+            if (statement.executeUpdate() != 1) {
+                throw new SQLException("Could not insert legacy anchor " + binding.uuid());
             }
-
-            try (PreparedStatement insertStatement = connection.prepareStatement(
-                    "INSERT INTO respawn_anchors (anchor_uuid, location_key) VALUES (?, ?)")) {
-                insertStatement.setString(1, uuid);
-                insertStatement.setString(2, locationKey);
-                insertStatement.executeUpdate();
-            }
-
-            connection.commit();
-        } catch (SQLException exception) {
-            rollbackQuietly();
-            logSqlWarning("Could not migrate respawn anchor " + uuid + " from legacy YAML", exception);
-        } finally {
-            resetAutoCommitQuietly(originalAutoCommit);
         }
     }
 
-    private boolean isMetaFlagSet(String key) {
-        String sql = "SELECT value FROM meta WHERE key = ?";
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, key);
-            try (ResultSet resultSet = statement.executeQuery()) {
-                return resultSet.next();
-            }
-        } catch (SQLException exception) {
-            logSqlWarning("Could not read metadata flag " + key, exception);
-            return false;
+    private static String canonicalLocationKey(String location) {
+        var parts = LOCATION_KEY.matcher(location);
+        if (!parts.matches() || parts.group(1).isBlank()) {
+            throw new IllegalArgumentException("Expected an anchor location in world;x;y;z form");
         }
+        return parts.group(1) + ";" + Integer.parseInt(parts.group(2)) + ";" + Integer.parseInt(parts.group(3))
+                + ";" + Integer.parseInt(parts.group(4));
     }
 
-    private void setMetaFlag(String key) {
-        String sql = "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)";
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, key);
-            statement.setString(2, "1");
-            statement.executeUpdate();
-        } catch (SQLException exception) {
-            logSqlWarning("Could not save metadata flag " + key, exception);
-        }
-    }
-
-    private void rollbackQuietly() {
-        try {
-            if (connection != null && !connection.getAutoCommit()) {
-                connection.rollback();
-            }
-        } catch (SQLException exception) {
-            logSqlWarning("Could not rollback respawn anchor transaction", exception);
-        }
-    }
-
-    private void resetAutoCommitQuietly(boolean originalAutoCommit) {
-        try {
-            if (connection != null) {
-                connection.setAutoCommit(originalAutoCommit);
-            }
-        } catch (SQLException exception) {
-            logSqlWarning("Could not restore auto-commit for respawn anchor database", exception);
-        }
-    }
-
-    private void logSqlWarning(String message, SQLException exception) {
-        plugin.getLogger().warning(message + ": " + exception.getMessage());
+    private record AnchorBinding(String uuid, String locationKey) {
     }
 }

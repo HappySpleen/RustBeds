@@ -6,6 +6,7 @@ import org.bukkit.entity.Player;
 import java.io.Serializable;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 
 public class PlayerBedsData implements Serializable {
     private static final long serialVersionUID = 6158573570409965948L;
@@ -142,6 +143,34 @@ public class PlayerBedsData implements Serializable {
 
     public HashMap<String, BedData> getPlayerBedData() {
         return bedData;
+    }
+
+    public void validateForStorage() {
+        if (bedData == null) {
+            throw new IllegalArgumentException("Missing saved respawn point list");
+        }
+        for (Map.Entry<?, ?> entry : bedData.entrySet()) {
+            if (!(entry.getKey() instanceof String id) || !isUuid(id)) {
+                throw new IllegalArgumentException("Invalid saved respawn point UUID");
+            }
+            if (!(entry.getValue() instanceof BedData point)) {
+                throw new IllegalArgumentException("Missing or invalid respawn point " + id);
+            }
+            try {
+                point.validateForStorage();
+            } catch (IllegalArgumentException exception) {
+                throw new IllegalArgumentException("Invalid respawn point " + id + ": " + exception.getMessage(),
+                        exception);
+            }
+        }
+    }
+
+    private static boolean isUuid(String id) {
+        try {
+            return UUID.fromString(id).toString().equalsIgnoreCase(id);
+        } catch (IllegalArgumentException exception) {
+            return false;
+        }
     }
 
     private boolean hasPrimaryBed() {

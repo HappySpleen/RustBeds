@@ -11,6 +11,8 @@ import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.PlayerBedsData;
 import me.happy.rustbeds.models.ShareInvite;
 import me.happy.rustbeds.utils.AuditLog;
+import me.happy.rustbeds.utils.BedsUtils.Presence;
+import me.happy.rustbeds.utils.PlayerBedStore.OwnershipChange;
 import me.happy.rustbeds.utils.PlayerUtils;
 import me.happy.rustbeds.utils.PluginKeys;
 import net.kyori.adventure.text.Component;
@@ -40,6 +42,7 @@ import org.bukkit.inventory.meta.SkullMeta;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -55,12 +58,13 @@ import static me.happy.rustbeds.gui.MenuItems.fillBottomRow;
 import static me.happy.rustbeds.gui.MenuItems.fillInventory;
 import static me.happy.rustbeds.utils.BedsUtils.consumeRespawnAnchorCharge;
 import static me.happy.rustbeds.utils.BedsUtils.getRespawnAnchorCharges;
-import static me.happy.rustbeds.utils.BedsUtils.isRegisteredRespawnPointPresent;
+import static me.happy.rustbeds.utils.BedsUtils.verifyRespawnPoint;
 import static me.happy.rustbeds.utils.BedsUtils.removePlayerBed;
 import static me.happy.rustbeds.utils.PlayerUtils.getPlayerRespawnLoc;
 import static me.happy.rustbeds.utils.PlayerUtils.getOfflinePlayerName;
 import static me.happy.rustbeds.utils.PlayerUtils.loadPlayerBedsData;
 import static me.happy.rustbeds.utils.PlayerUtils.savePlayerBedsData;
+import static me.happy.rustbeds.utils.PlayerUtils.sendStorageFailure;
 import static me.happy.rustbeds.utils.PlayerUtils.setPropPlayer;
 import static me.happy.rustbeds.utils.PlayerUtils.undoPropPlayer;
 import static me.happy.rustbeds.utils.RespawnSafetyUtils.findSafeRespawnLocation;
@@ -317,7 +321,7 @@ public class RespawnMenuHandler implements Listener {
                 }
 
                 BedData bedData = playerBedsData.getPlayerBedData().get(uuid);
-                if (bedData == null || !isRegisteredRespawnPointPresent(bedData, uuid)) {
+                if (bedData == null) {
                     showListMenu(player, holder.getPage());
                     return;
                 }
@@ -383,7 +387,7 @@ public class RespawnMenuHandler implements Listener {
         switch (slot) {
             case ACTION_BACK_SLOT -> openManageMenu(player, holder.getPage());
             case ACTION_RENAME_SLOT -> {
-                if (entry.status() == BedStatus.MISSING) {
+                if (!entry.status().isPointVerified()) {
                     return;
                 }
 
@@ -391,7 +395,7 @@ public class RespawnMenuHandler implements Listener {
                 BedMenuInputListener.beginRenamePrompt(player, bedUuid, holder.getPage(), entry.displayName());
             }
             case ACTION_PRIMARY_SLOT -> {
-                if (entry.status() == BedStatus.MISSING
+                if (!entry.status().isPointVerified()
                         || entry.status() == BedStatus.DISABLED
                         || entry.bedData().isPrimary()) {
                     return;
@@ -407,19 +411,24 @@ public class RespawnMenuHandler implements Listener {
                 showManageActionMenu(player, holder.getPage(), bedUuid);
             }
             case ACTION_SHARE_SLOT -> {
-                if (!plugin.getConfig().getBoolean("bed-sharing") || entry.status() == BedStatus.MISSING) {
+                if (!plugin.getConfig().getBoolean("bed-sharing") || !entry.status().isPointVerified()) {
                     return;
                 }
 
                 showShareMenu(player, bedUuid, 0);
             }
             case ACTION_REMOVE_SLOT -> {
-                BedData removedPoint = removePlayerBed(bedUuid, player);
-                if (removedPoint != null) {
-                    AuditLog.logPlayerRemove(player, bedUuid, removedPoint);
+                try {
+                    BedData removedPoint = removePlayerBed(bedUuid, player);
+                    if (removedPoint != null) {
+                        AuditLog.logPlayerRemove(player, bedUuid, removedPoint);
+                        player.sendMessage(ChatColor.YELLOW
+                                + plugin.message("bed-removed-successfully-message", "Bed removed successfully!"));
+                    }
+                } catch (SQLException exception) {
+                    sendStorageFailure(player, exception);
+                    return;
                 }
-                player.sendMessage(ChatColor.YELLOW
-                        + plugin.message("bed-removed-successfully-message", "Bed removed successfully!"));
                 openManageMenu(player, holder.getPage());
             }
             default -> {
@@ -505,9 +514,7 @@ public class RespawnMenuHandler implements Listener {
                     return;
                 }
 
-                if (applyShareInvite(player, invite)) {
-                    plugin.getPlayerBedStore().deleteShareInvite(invite.inviteId());
-                }
+                applyShareInvite(player, invite);
                 showShareInviteListMenu(player, holder.getPage());
             }
             case INVITE_DENY_SLOT -> {
@@ -605,7 +612,13 @@ public class RespawnMenuHandler implements Listener {
             return;
         }
 
-        List<OfflinePlayer> candidates = getShareCandidates(player, bedUuid);
+        List<OfflinePlayer> candidates;
+        try {
+            candidates = getShareCandidates(player, bedUuid);
+        } catch (SQLException exception) {
+            sendStorageFailure(player, exception);
+            return;
+        }
         int totalPages = Math.max(1, (int) Math.ceil(candidates.size() / (double) PAGE_SIZE));
         int page = Math.max(0, Math.min(requestedPage, totalPages - 1));
 
@@ -786,8 +799,8 @@ public class RespawnMenuHandler implements Listener {
 
         inventory.setItem(ACTION_PREVIEW_SLOT, createBedPreviewItem(entry));
         inventory.setItem(ACTION_RENAME_SLOT, createActionItem(
-                entry.status() != BedStatus.MISSING ? Material.NAME_TAG : Material.GRAY_DYE,
-                entry.status() != BedStatus.MISSING,
+                entry.status().isPointVerified() ? Material.NAME_TAG : Material.GRAY_DYE,
+                entry.status().isPointVerified(),
                 plugin.message("bed-action-rename", "Rename bed"),
                 plugin.message("bed-action-rename-lore", "Rename this saved bed.")));
         inventory.setItem(ACTION_PRIMARY_SLOT, createPrimaryActionItem(entry));
@@ -896,7 +909,7 @@ public class RespawnMenuHandler implements Listener {
         MenuItems.setName(meta, switch (entry.status()) {
             case AVAILABLE -> ChatColor.GREEN + entry.displayName();
             case COOLDOWN -> ChatColor.GOLD + entry.displayName();
-            case DEPLETED, DISABLED, MISSING, OBSTRUCTED -> ChatColor.RED + entry.displayName();
+            case DEPLETED, DISABLED, MISSING, UNVERIFIABLE, OBSTRUCTED -> ChatColor.RED + entry.displayName();
         });
         MenuItems.setLore(meta, buildBedLore(entry, session));
 
@@ -926,8 +939,7 @@ public class RespawnMenuHandler implements Listener {
                     "This respawn anchor has no charges."));
             case DISABLED -> lore.add(ChatColor.RED + plugin.message("respawn-anchor-disabled",
                     "Respawn anchors are disabled in config."));
-            case MISSING -> lore.add(ChatColor.RED
-                    + plugin.message("respawn-menu-bed-missing", "This bed no longer exists."));
+            case MISSING, UNVERIFIABLE -> lore.add(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
             case OBSTRUCTED -> lore.add(ChatColor.RED + plugin.message("respawn-menu-bed-obstructed",
                     "Your bed is obstructed. Choose a different registered respawn point."));
         }
@@ -937,7 +949,7 @@ public class RespawnMenuHandler implements Listener {
     }
 
     private static ItemStack createPrimaryActionItem(BedMenuEntry entry) {
-        if (entry.status() == BedStatus.MISSING || entry.status() == BedStatus.DISABLED) {
+        if (!entry.status().isPointVerified() || entry.status() == BedStatus.DISABLED) {
             return createActionItem(Material.GRAY_DYE, false,
                     plugin.message("bed-action-primary", "Set primary"),
                     plugin.message("bed-action-unavailable-lore", "This action is unavailable for this respawn point."));
@@ -954,7 +966,7 @@ public class RespawnMenuHandler implements Listener {
     }
 
     private static ItemStack createShareActionItem(BedMenuEntry entry) {
-        if (entry.status() == BedStatus.MISSING) {
+        if (!entry.status().isPointVerified()) {
             return createActionItem(Material.GRAY_DYE, false,
                     sharingModeMessage("bed-action-share", "Share bed", "bed-action-transfer", "Transfer point"),
                     plugin.message("bed-action-unavailable-lore", "This action is unavailable for missing beds."));
@@ -1047,8 +1059,11 @@ public class RespawnMenuHandler implements Listener {
             return false;
         }
 
-        savePlayerBedsData(player, playerBedsData);
-        return true;
+        if (savePlayerBedsData(player, playerBedsData)) {
+            return true;
+        }
+        sendStorageFailure(player);
+        return false;
     }
 
     private static void teleportToSavedBed(Player player, PlayerBedsData playerBedsData, String uuid) {
@@ -1071,13 +1086,16 @@ public class RespawnMenuHandler implements Listener {
             return;
         }
 
-        cancelSession(player.getUniqueId());
-
-        PersistentDataContainer playerData = player.getPersistentDataContainer();
         if (bedData.usesCooldown() && !plugin.hasSkipCooldownPermission(player)) {
             bedData.setBedCooldown(System.currentTimeMillis() + (plugin.getConfig().getLong("bed-cooldown") * 1000L));
+            if (!savePlayerBedsData(player, playerBedsData)) {
+                sendStorageFailure(player);
+                sendPlayerToDefaultRespawn(player, false);
+                return;
+            }
         }
-        savePlayerBedsData(player, playerBedsData);
+        cancelSession(player.getUniqueId());
+        PersistentDataContainer playerData = player.getPersistentDataContainer();
         playerData.remove(PluginKeys.spawnLoc());
 
         undoPropPlayer(player);
@@ -1087,7 +1105,7 @@ public class RespawnMenuHandler implements Listener {
         }
 
         if (bedData.isRespawnAnchor()) {
-            consumeRespawnAnchorCharge(bedData);
+            consumeRespawnAnchorCharge(bedData, uuid);
         }
     }
 
@@ -1133,7 +1151,10 @@ public class RespawnMenuHandler implements Listener {
     }
 
     private static void denyShareInvite(Player receiver, ShareInvite invite) {
-        plugin.getPlayerBedStore().deleteShareInvite(invite.inviteId());
+        if (!plugin.getPlayerBedStore().deleteShareInvite(invite.inviteId())) {
+            sendStorageFailure(receiver);
+            return;
+        }
         String senderName = getInviteSenderName(invite);
         receiver.sendMessage(ChatColor.YELLOW + inviteModeMessage(invite, "bed-share-invite-denied",
                 "Denied {1}'s shared respawn point request.", "bed-transfer-invite-denied",
@@ -1156,6 +1177,13 @@ public class RespawnMenuHandler implements Listener {
         if (ownerBedsData == null || ownerBedsData.getPlayerBedData() == null || !ownerBedsData.hasBed(bedUuid)) {
             owner.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
                     "You have not registered this bed!"));
+            return false;
+        }
+
+        Presence presence = verifyRespawnPoint(ownerBedsData.getPlayerBedData().get(bedUuid), bedUuid);
+        if (presence != Presence.PRESENT) {
+            BedStatus status = presence == Presence.UNVERIFIABLE ? BedStatus.UNVERIFIABLE : BedStatus.MISSING;
+            owner.sendMessage(ChatColor.RED + status.pointUnavailableMessage(plugin));
             return false;
         }
 
@@ -1219,37 +1247,46 @@ public class RespawnMenuHandler implements Listener {
 
     private static boolean applyShareInvite(Player receiver, ShareInvite invite) {
         OfflinePlayer owner = Bukkit.getOfflinePlayer(invite.senderId());
-        PlayerBedsData ownerBedsData = getPlayerBedsData(owner);
-        if (ownerBedsData == null || ownerBedsData.getPlayerBedData() == null
-                || !ownerBedsData.hasBed(invite.bedUuid())) {
-            plugin.getPlayerBedStore().deleteShareInvite(invite.inviteId());
-            receiver.sendMessage(ChatColor.RED + inviteModeMessage(invite, "bed-share-invite-unavailable",
-                    "That shared respawn point is no longer available.", "bed-transfer-invite-unavailable",
-                    "That transferred respawn point is no longer available."));
-            return false;
-        }
-
-        PlayerBedsData receiverBedsData = getPlayerBedsData(receiver);
-        if (receiverBedsData == null) {
-            receiverBedsData = new PlayerBedsData();
-        }
-        if (receiverBedsData.hasBed(invite.bedUuid())) {
-            plugin.getPlayerBedStore().deleteShareInvite(invite.inviteId());
-            receiver.sendMessage(ChatColor.RED + plugin.message("bed-share-invite-already-has",
-                    "You already have that respawn point."));
-            return false;
-        }
-
+        var store = plugin.getPlayerBedStore();
         String ownerName = getInviteSenderName(invite);
-        ownerBedsData.shareBed(receiverBedsData, invite.bedUuid(), invite.transferOwnership(), ownerName);
-        savePlayerBedsData(receiver, receiverBedsData);
-        savePlayerBedsData(owner, ownerBedsData);
-        AuditLog.logPlayerShareAccepted(receiver, owner, invite.bedUuid(),
-                receiverBedsData.getPlayerBedData().get(invite.bedUuid()), invite.transferOwnership());
-        if (invite.transferOwnership()) {
-            plugin.getPlayerBedStore().deleteShareInvitesForBed(invite.bedUuid());
+        OwnershipChange change;
+        try {
+            BedData point = store.readOwnedPoint(invite.senderId(), invite.bedUuid());
+            if (point == null) {
+                sendShareSourceMissing(receiver, invite);
+                return false;
+            }
+            Presence presence = verifyRespawnPoint(point, invite.bedUuid());
+            if (presence != Presence.PRESENT) {
+                BedStatus status = presence == Presence.UNVERIFIABLE ? BedStatus.UNVERIFIABLE : BedStatus.MISSING;
+                receiver.sendMessage(ChatColor.RED + status.pointUnavailableMessage(plugin));
+                return false;
+            }
+            change = store.acceptShareInvite(invite, receiver.getUniqueId(), ownerName);
+        } catch (SQLException exception) {
+            sendStorageFailure(receiver, exception);
+            return false;
         }
 
+        switch (change.status()) {
+            case SOURCE_MISSING -> {
+                sendShareSourceMissing(receiver, invite);
+                return false;
+            }
+            case ALREADY_OWNED -> {
+                receiver.sendMessage(ChatColor.RED + plugin.message("bed-share-invite-already-has",
+                        "You already have that respawn point."));
+                return false;
+            }
+            case INVITE_UNAVAILABLE -> {
+                receiver.sendMessage(ChatColor.RED + inviteModeMessage(invite, "bed-share-invite-not-found",
+                        "Share request not found or expired.", "bed-transfer-invite-not-found",
+                        "Transfer request not found or expired."));
+                return false;
+            }
+            case COMMITTED -> AuditLog.logPlayerShareAccepted(receiver, owner, invite.bedUuid(), change.point(),
+                    invite.transferOwnership());
+        }
         receiver.sendMessage(ChatColor.YELLOW + inviteModeMessage(invite, "bed-share-invite-accepted",
                 "Accepted {1}'s shared respawn point.", "bed-transfer-invite-accepted",
                 "Accepted {1}'s transferred respawn point.").replace("{1}", ownerName));
@@ -1258,6 +1295,12 @@ public class RespawnMenuHandler implements Listener {
                 "bed-transfer-invite-accepted-owner", "{1} accepted your transferred respawn point request.")
                 .replace("{1}", getOfflinePlayerName(receiver)));
         return true;
+    }
+
+    private static void sendShareSourceMissing(Player receiver, ShareInvite invite) {
+        receiver.sendMessage(ChatColor.RED + inviteModeMessage(invite, "bed-share-invite-unavailable",
+                "That shared respawn point is no longer available.", "bed-transfer-invite-unavailable",
+                "That transferred respawn point is no longer available."));
     }
 
     private static void sendShareInviteNotification(Player receiver, int inviteCount) {
@@ -1382,7 +1425,11 @@ public class RespawnMenuHandler implements Listener {
     }
 
     private static BedStatus resolveStatus(Player player, String uuid, BedData bedData) {
-        if (!isRegisteredRespawnPointPresent(bedData, uuid)) {
+        Presence presence = verifyRespawnPoint(bedData, uuid);
+        if (presence == Presence.UNVERIFIABLE) {
+            return BedStatus.UNVERIFIABLE;
+        }
+        if (presence == Presence.ABSENT) {
             return BedStatus.MISSING;
         }
         if (bedData.isRespawnAnchor()) {
@@ -1411,7 +1458,7 @@ public class RespawnMenuHandler implements Listener {
                 "Your bed is obstructed. Choose a different registered respawn point."));
     }
 
-    private static List<OfflinePlayer> getShareCandidates(Player player, String bedUuid) {
+    private static List<OfflinePlayer> getShareCandidates(Player player, String bedUuid) throws SQLException {
         Map<UUID, OfflinePlayer> knownPlayers = new HashMap<>();
         Bukkit.getOnlinePlayers().forEach(target -> knownPlayers.put(target.getUniqueId(), target));
         for (OfflinePlayer target : Bukkit.getOfflinePlayers()) {
@@ -1486,8 +1533,7 @@ public class RespawnMenuHandler implements Listener {
                         + plugin.message("respawn-anchor-depleted", "This respawn anchor has no charges."));
                 case DISABLED -> lore.add(ChatColor.RED
                         + plugin.message("respawn-anchor-disabled", "Respawn anchors are disabled in config."));
-                case MISSING -> lore.add(ChatColor.RED
-                        + plugin.message("respawn-menu-bed-missing", "This bed no longer exists."));
+                case MISSING, UNVERIFIABLE -> lore.add(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
                 case OBSTRUCTED -> lore.add(ChatColor.RED + plugin.message("respawn-menu-bed-obstructed",
                         "Your bed is obstructed. Choose a different registered respawn point."));
             }
@@ -1511,8 +1557,8 @@ public class RespawnMenuHandler implements Listener {
                             + plugin.message("respawn-anchor-disabled", "Respawn anchors are disabled in config."));
                     lore.add(ChatColor.YELLOW + plugin.message("manage-menu-click-manage", "Click to manage this bed."));
                 }
-                case MISSING -> {
-                    lore.add(ChatColor.RED + plugin.message("respawn-menu-bed-missing", "This bed no longer exists."));
+                case MISSING, UNVERIFIABLE -> {
+                    lore.add(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
                     lore.add(ChatColor.YELLOW + plugin.message("manage-menu-click-manage", "Click to manage this bed."));
                 }
                 case OBSTRUCTED -> {

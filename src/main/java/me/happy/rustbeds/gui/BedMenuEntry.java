@@ -24,7 +24,7 @@ public record BedMenuEntry(String uuid, BedData bedData, String displayName, Bed
     public Material displayMaterial() {
         return switch (status) {
             case COOLDOWN -> Material.CLOCK;
-            case DEPLETED, DISABLED, MISSING, OBSTRUCTED -> Material.BARRIER;
+            case DEPLETED, DISABLED, MISSING, UNVERIFIABLE, OBSTRUCTED -> Material.BARRIER;
             case AVAILABLE -> bedData.getBedMaterial();
         };
     }

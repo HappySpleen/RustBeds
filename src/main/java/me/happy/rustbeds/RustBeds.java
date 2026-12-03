@@ -7,6 +7,7 @@ import me.happy.rustbeds.gui.BedrockMenus;
 import me.happy.rustbeds.listeners.*;
 import me.happy.rustbeds.metrics.MetricsBootstrap;
 import me.happy.rustbeds.models.BedData;
+import me.happy.rustbeds.utils.AtomicFileWrite;
 import me.happy.rustbeds.utils.AuditLog;
 import me.happy.rustbeds.utils.BackupManager;
 import me.happy.rustbeds.utils.BedBlockStore;
@@ -25,10 +26,14 @@ import org.bukkit.permissions.Permissible;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.*;
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -41,6 +46,7 @@ public final class RustBeds extends JavaPlugin {
     private static final String LEGACY_PLUGIN_FOLDER_NAME = "MultipleBedSpawn";
     private static final String DATABASE_FILE_NAME = "respawn-points.db";
     private static final String FRESH_CONFIG_ON_VERSION_CHANGE_PATH = "backups.config.fresh-on-version-change";
+    private static final String CONFIG_BACKUP_BEFORE_UPDATE_PATH = "backups.config.backup-before-update";
     private static final String SAFE_LOCATION_VERTICAL_RADIUS_PATH = "safe-location-search.vertical-radius-blocks";
     private static final String SAFE_LOCATION_REQUIRED_SPACE_HEIGHT_PATH =
             "safe-location-search.required-space-height-blocks";
@@ -356,41 +362,84 @@ public final class RustBeds extends JavaPlugin {
                 mergeConfigWithTemplate(configFile);
             }
         } catch (IOException | InvalidConfigurationException exception) {
-            getLogger().severe("Could not update config.yml with bundled comments: " + exception.getMessage());
+            getLogger().severe("Could not update config.yml: " + exception.getMessage());
         }
 
         reloadConfig();
     }
 
     private void mergeConfigWithTemplate(File configFile) throws IOException, InvalidConfigurationException {
-        String existingContent = Files.readString(configFile.toPath(), StandardCharsets.UTF_8);
+        Path path = configFile.toPath().toRealPath();
+        byte[] previous = Files.readAllBytes(path);
+        String existingContent = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(previous)).toString();
         YamlConfiguration existingConfig = loadConfigWithComments(existingContent);
         ConfigVersionInfo configVersionInfo = readConfigVersionInfo(existingConfig);
-        boolean freshConfigRequested = existingConfig.getBoolean(FRESH_CONFIG_ON_VERSION_CHANGE_PATH, false)
-                && configVersionInfo.isDifferentFrom(CURRENT_CONFIG_VERSION);
-        if (configVersionInfo.shouldUpdateTo(CURRENT_CONFIG_VERSION) || freshConfigRequested) {
-            backupManager.backupConfigBeforeVersionUpdate(configFile, configVersionInfo.backupLabel(),
-                    CURRENT_CONFIG_VERSION);
-        }
-        if (freshConfigRequested) {
-            Files.writeString(configFile.toPath(), readBundledConfigTemplate(), StandardCharsets.UTF_8);
+        if (configVersionInfo.isNewerThan(CURRENT_CONFIG_VERSION)) {
             getLogger().warning("config.yml version " + configVersionInfo.backupLabel()
-                    + " differs from bundled config version " + CURRENT_CONFIG_VERSION
-                    + ". Created a fresh config.yml from bundled defaults.");
-            sendFreshConfigReviewWarning();
+                    + " is newer than this plugin supports (" + CURRENT_CONFIG_VERSION + "). Keeping it as written.");
             return;
         }
 
-        YamlConfiguration mergedConfig = loadConfigWithComments(readBundledConfigTemplate());
+        boolean upgrading = configVersionInfo.shouldUpdateTo(CURRENT_CONFIG_VERSION);
+        boolean freshConfigRequested = upgrading && existingConfig.getBoolean(FRESH_CONFIG_ON_VERSION_CHANGE_PATH, false);
+        String updatedContent = readBundledConfigTemplate();
+        if (!freshConfigRequested) {
+            YamlConfiguration mergedConfig = loadConfigWithComments(updatedContent);
+            copyConfiguredValues(existingConfig, mergedConfig);
+            copyCustomValues(existingConfig, mergedConfig);
+            applyConfigMigrations(configVersionInfo, mergedConfig);
+            mergedConfig.set("config-version", CURRENT_CONFIG_VERSION);
+            updatedContent = mergedConfig.saveToString();
+        }
+        if (normalizeLineEndings(existingContent).equals(normalizeLineEndings(updatedContent))) {
+            return;
+        }
 
-        copyConfiguredValues(existingConfig, mergedConfig);
-        copyCustomValues(existingConfig, mergedConfig);
-        applyConfigMigrations(existingConfig, mergedConfig);
-        syncConfigVersion(mergedConfig);
+        byte[] updated = updatedContent.getBytes(StandardCharsets.UTF_8);
+        AtomicFileWrite.replace(path, staged -> {
+            AtomicFileWrite.writeAndSync(staged, updated);
+            validateStagedConfig(staged, updated);
+            var permissions = Files.getFileAttributeView(path, PosixFileAttributeView.class);
+            if (permissions != null) {
+                Files.setPosixFilePermissions(staged, permissions.readAttributes().permissions());
+            }
+            ensureConfigUnchanged(path, previous);
+            if (existingConfig.getBoolean(CONFIG_BACKUP_BEFORE_UPDATE_PATH, true)
+                    && !backupManager.backupConfigBeforeVersionUpdate(configVersionInfo.backupLabel(),
+                            CURRENT_CONFIG_VERSION, previous)) {
+                throw new IOException("Could not verify a backup of the current config.yml");
+            }
+            ensureConfigUnchanged(path, previous);
+        });
 
-        String mergedContent = mergedConfig.saveToString();
-        if (!normalizeLineEndings(existingContent).equals(normalizeLineEndings(mergedContent))) {
-            Files.writeString(configFile.toPath(), mergedContent, StandardCharsets.UTF_8);
+        if (freshConfigRequested) {
+            getLogger().warning("Replaced config.yml version " + configVersionInfo.backupLabel()
+                    + " with bundled defaults for config version " + CURRENT_CONFIG_VERSION + ".");
+            sendFreshConfigReviewWarning();
+        } else if (upgrading) {
+            getLogger().info("Updated config.yml version " + configVersionInfo.backupLabel()
+                    + " to " + CURRENT_CONFIG_VERSION + " and applied new defaults.");
+        }
+    }
+
+    private void validateStagedConfig(Path staged, byte[] expected) throws IOException {
+        byte[] actual = Files.readAllBytes(staged);
+        if (!Arrays.equals(expected, actual)) {
+            throw new IOException("The staged config.yml is incomplete");
+        }
+        try {
+            YamlConfiguration candidate = loadConfigWithComments(new String(actual, StandardCharsets.UTF_8));
+            if (!candidate.isInt("config-version") || candidate.getInt("config-version") != CURRENT_CONFIG_VERSION) {
+                throw new IOException("The staged config.yml has an unexpected schema version");
+            }
+        } catch (InvalidConfigurationException exception) {
+            throw new IOException("The staged config.yml is not valid YAML", exception);
+        }
+    }
+
+    private static void ensureConfigUnchanged(Path path, byte[] previous) throws IOException {
+        if (!Arrays.equals(previous, Files.readAllBytes(path))) {
+            throw new IOException("config.yml changed while the update was being prepared");
         }
     }
 
@@ -440,9 +489,8 @@ public final class RustBeds extends JavaPlugin {
         }
     }
 
-    private void applyConfigMigrations(YamlConfiguration source, YamlConfiguration target) {
-        int configVersion = source.isInt("config-version") ? source.getInt("config-version") : 0;
-        if (configVersion >= 5) {
+    private void applyConfigMigrations(ConfigVersionInfo version, YamlConfiguration target) {
+        if (!version.shouldUpdateTo(5)) {
             return;
         }
 
@@ -485,40 +533,15 @@ public final class RustBeds extends JavaPlugin {
         return content.replace("\r\n", "\n");
     }
 
-    private void syncConfigVersion(YamlConfiguration config) {
-        if (!config.isInt("config-version")) {
-            if (config.contains("config-version")) {
-                getLogger().warning("config.yml has a non-numeric config-version. Resetting it to "
-                        + CURRENT_CONFIG_VERSION + ".");
-            }
-
-            config.set("config-version", CURRENT_CONFIG_VERSION);
-            return;
-        }
-
-        int configVersion = config.getInt("config-version");
-        if (configVersion < CURRENT_CONFIG_VERSION) {
-            getLogger().warning("Outdated config.yml version " + configVersion + " detected. Updating it to "
-                    + CURRENT_CONFIG_VERSION + " and applying any new default values.");
-            config.set("config-version", CURRENT_CONFIG_VERSION);
-            return;
-        }
-
-        if (configVersion > CURRENT_CONFIG_VERSION) {
-            getLogger().warning("config.yml version " + configVersion + " is newer than this plugin supports ("
-                    + CURRENT_CONFIG_VERSION + ").");
-        }
-    }
-
     private ConfigVersionInfo readConfigVersionInfo(YamlConfiguration config) {
         if (!config.contains("config-version")) {
             return new ConfigVersionInfo(null, "missing");
         }
-        if (!config.isInt("config-version")) {
-            return new ConfigVersionInfo(null, "invalid");
+        Object value = config.get("config-version");
+        if (value instanceof Integer || value instanceof Long || value instanceof BigInteger) {
+            return new ConfigVersionInfo(new BigInteger(value.toString()), value.toString());
         }
-        int configVersion = config.getInt("config-version");
-        return new ConfigVersionInfo(configVersion, String.valueOf(configVersion));
+        return new ConfigVersionInfo(null, "invalid");
     }
 
     private void sendFreshConfigReviewWarning() {
@@ -528,13 +551,13 @@ public final class RustBeds extends JavaPlugin {
                 + "/config.yml before allowing players to join because custom settings were reset to defaults.");
     }
 
-    private record ConfigVersionInfo(Integer version, String backupLabel) {
-        private boolean isDifferentFrom(int currentConfigVersion) {
-            return version == null || version != currentConfigVersion;
+    private record ConfigVersionInfo(BigInteger version, String backupLabel) {
+        private boolean isNewerThan(int currentConfigVersion) {
+            return version != null && version.compareTo(BigInteger.valueOf(currentConfigVersion)) > 0;
         }
 
         private boolean shouldUpdateTo(int currentConfigVersion) {
-            return version == null || version < currentConfigVersion;
+            return version == null || version.compareTo(BigInteger.valueOf(currentConfigVersion)) < 0;
         }
     }
 }

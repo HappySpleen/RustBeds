@@ -23,7 +23,9 @@ public class BedsDataType implements PersistentDataType<byte[], PlayerBedsData> 
 
     @Override
     public PlayerBedsData fromPrimitive(byte[] primitive, PersistentDataAdapterContext context) {
-        return PluginSerializationUtils.deserialize(primitive, PlayerBedsData.class);
+        PlayerBedsData data = PluginSerializationUtils.deserialize(primitive, PlayerBedsData.class);
+        data.validateForStorage();
+        return data;
     }
 
 }

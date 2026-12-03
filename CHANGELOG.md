@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.11.2] - 2026-12-03 - P0 hit list
+
+Requires **Paper 26.3** and **Java 25 or newer**.
+
+### Fixed
+
+- Bed and respawn anchor registration checks the quota without modifying saved points or loading chunks. With linked worlds enabled, saved points in unloaded worlds still use a slot, as do points that cannot be verified because of a registry read error. Confirmed missing points stop counting toward the limit.
+- Unverifiable destinations appear as unavailable in Java and Bedrock menus and retain their saved ownership. A verified destruction event or an explicit removal can delete the saved point.
+- Reaching the quota leaves a new bed or anchor unregistered. Interacting with a point the player already owns still works at the limit.
+- Accepting a share or transfer and granting a point as an admin now commit ownership and invitation changes together. A failed write preserves both players' saved points and pending requests so the action can be retried.
+- Removing the last owner commits the physical UUID cleanup with the ownership change. A failed registry write keeps the saved point and its invitations intact. Confirmations and audit entries follow a successful commit.
+- Saved-point lists are validated and bound before replacing existing rows. Validation errors and unsuccessful writes preserve the previous list. Malformed legacy data is reported and stays eligible for import after correction.
+- Java and Bedrock admin menus and rename prompts check current admin permissions after opening. Revoked access invalidates the stale view or prompt, including nested teleport and grant screens.
+- Java respawn and admin menus and the RustBeds rename anvil cancel drags that touch the top inventory. The items stay on the cursor, and drags confined to the player inventory still work.
+- Legacy player data, ownership queues, and anchor mappings import atomically with their completion markers. A missing source can be picked up later. Malformed data and database failures keep the source available for retry.
+- Legacy player imports add missing points while preserving existing SQLite entries. Repeated queue records are coalesced, and conflicting anchor mappings leave the registry intact for correction.
+- Config updates stage and validate the new YAML before replacing the live file atomically. A backup is required by default, and config files with a newer schema are kept as written.
+
 ## [1.11.1] - 2026-12-01
 
 Requires **Paper 26.3** and **Java 25 or newer**.

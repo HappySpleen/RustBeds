@@ -6,11 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [1.11.2] - 2026-12-03 - P0 hit list
+## [1.11.2] - 2026-12-03
 
 Requires **Paper 26.3** and **Java 25 or newer**.
 
-### Fixed
+### P0 hit list
 
 - Bed and respawn anchor registration checks the quota without modifying saved points or loading chunks. With linked worlds enabled, saved points in unloaded worlds still use a slot, as do points that cannot be verified because of a registry read error. Confirmed missing points stop counting toward the limit.
 - Unverifiable destinations appear as unavailable in Java and Bedrock menus and retain their saved ownership. A verified destruction event or an explicit removal can delete the saved point.

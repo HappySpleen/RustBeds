@@ -159,7 +159,6 @@ jobs:
         run: mvn -B -ntp clean package
 
       - name: Prepare release notes
-        id: notes
         if: steps.release.outputs.should_release == 'true'
         shell: bash
         env:
@@ -187,18 +186,6 @@ jobs:
             } > release-notes.md
           fi
 
-          title="$(
-            awk -v heading="## [$VERSION] - " '
-              index($0, heading) == 1 {
-                suffix = substr($0, length(heading) + 1)
-                sub(/\r$/, "", suffix)
-                if (suffix ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] - .+/) print substr(suffix, 14)
-                exit
-              }
-            ' CHANGELOG.md
-          )"
-          printf 'title=%s\n' "${title:-RustBeds $VERSION}" >> "$GITHUB_OUTPUT"
-
       - name: Create release tag
         if: steps.release.outputs.should_release == 'true' && steps.release_ref.outputs.create_tag == 'true'
         shell: bash
@@ -225,7 +212,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.release.outputs.tag }}
           VERSION: ${{ steps.release.outputs.version }}
-          RELEASE_TITLE: ${{ steps.notes.outputs.title }}
           ARTIFACT: ${{ steps.release.outputs.artifact }}
         run: |
           set -euo pipefail
@@ -240,12 +226,12 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" \
-              --title "$RELEASE_TITLE" \
+              --title "$VERSION" \
               --notes-file release-notes.md
             gh release upload "$TAG" "${assets[@]}" --clobber
           else
             gh release create "$TAG" "${assets[@]}" \
               --verify-tag \
-              --title "$RELEASE_TITLE" \
+              --title "$VERSION" \
               --notes-file release-notes.md
           fi

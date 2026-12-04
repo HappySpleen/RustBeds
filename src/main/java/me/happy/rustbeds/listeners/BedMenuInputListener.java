@@ -2,6 +2,7 @@ package me.happy.rustbeds.listeners;
 
 import me.happy.rustbeds.RustBeds;
 import me.happy.rustbeds.gui.AdminBedsMenuHolder;
+import me.happy.rustbeds.gui.BedrockMenus.Delivery;
 import me.happy.rustbeds.gui.MenuItems;
 import me.happy.rustbeds.gui.RespawnMenuHolder;
 import me.happy.rustbeds.models.BedData;
@@ -19,6 +20,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.event.inventory.PrepareAnvilEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.AnvilInventory;
@@ -42,10 +44,12 @@ import static me.happy.rustbeds.utils.PlayerUtils.sendStorageFailure;
 
 public class BedMenuInputListener implements Listener {
     private static final Map<UUID, RenamePrompt> RENAME_PROMPTS = new HashMap<>();
+    private static final Map<UUID, RenamePrompt> CLOSED_ANVILS = new HashMap<>();
     private static final int ANVIL_RESULT_SLOT = 2;
     private static final int MAX_NAME_LENGTH = 50;
 
     private static RustBeds plugin;
+    private final JavaMenuClicks javaClicks = new JavaMenuClicks();
 
     public BedMenuInputListener(RustBeds plugin) {
         BedMenuInputListener.plugin = plugin;
@@ -80,8 +84,9 @@ public class BedMenuInputListener implements Listener {
         if (!canRename(player, prompt)) {
             return;
         }
+        CLOSED_ANVILS.remove(player.getUniqueId());
         RENAME_PROMPTS.put(player.getUniqueId(), prompt);
-        if (!plugin.getBedrockMenus().rename(player,
+        Delivery delivery = plugin.getBedrockMenus().rename(player,
                 plugin.message("rename-anvil-title", "Rename respawn point"),
                 plugin.message("rename-anvil-input-lore", "Enter a new respawn point name."),
                 prompt.currentName(), prompt, input -> handleBedrockRename(player, prompt, input), () -> {
@@ -91,8 +96,18 @@ public class BedMenuInputListener implements Listener {
                     RENAME_PROMPTS.remove(player.getUniqueId());
                     player.sendMessage(ChatColor.YELLOW + plugin.message("rename-prompt-cancelled", "Renaming cancelled."));
                     reopenPromptMenu(player, prompt);
-                })) {
-            openRenameAnvil(player, prompt);
+                });
+        switch (delivery) {
+            case SENT -> { }
+            case UNSUPPORTED -> openRenameAnvil(player, prompt);
+            case FAILED -> {
+                if (isCurrentPrompt(player, prompt)) {
+                    RENAME_PROMPTS.remove(player.getUniqueId());
+                    player.sendMessage(ChatColor.RED + plugin.message("bedrock-rename-form-failed",
+                            "Could not open the Bedrock rename form. Choose Rename to try again."));
+                    reopenPromptMenu(player, prompt);
+                }
+            }
         }
     }
 
@@ -123,6 +138,9 @@ public class BedMenuInputListener implements Listener {
     }
 
     private static boolean canRename(Player player, RenamePrompt prompt) {
+        if (!RespawnMenuHandler.canOpenManagement(player)) {
+            return false;
+        }
         if (!prompt.isAdminPrompt() || plugin.hasAdminPermission(player)) {
             return true;
         }
@@ -134,7 +152,7 @@ public class BedMenuInputListener implements Listener {
         if (view != null && player.getOpenInventory() == view) {
             clearRenameAnvilItems(view);
             Bukkit.getScheduler().runTask(plugin, () -> {
-                if (player.isOnline() && player.getOpenInventory() == view) {
+                if (player.isOnline() && player.isConnected() && player.getOpenInventory() == view) {
                     player.closeInventory();
                     cleanPlayerRenameItems(player);
                 }
@@ -177,32 +195,43 @@ public class BedMenuInputListener implements Listener {
         }
 
         event.setCancelled(true);
-        if (!canRename(player, prompt) || event.getRawSlot() != ANVIL_RESULT_SLOT) {
+        if (prompt.isAdminPrompt() && !plugin.hasAdminPermission(player)) {
+            javaClicks.queue(plugin, player, view, () -> {
+                if (isCurrentPrompt(player, prompt)) {
+                    canRename(player, prompt);
+                }
+            });
+            return;
+        }
+        if (event.getRawSlot() != ANVIL_RESULT_SLOT) {
             return;
         }
 
-        String input = getAnvilRenameText(view, prompt).trim();
-        if (input.isBlank()) {
+        RenameSelection selection = new RenameSelection(prompt, getAnvilRenameText(view, prompt).trim());
+        javaClicks.queue(plugin, player, view, () -> submitRename(player, selection));
+    }
+
+    private static void submitRename(Player player, RenameSelection selection) {
+        RenamePrompt prompt = selection.prompt();
+        if (getAnvilPrompt(player, player.getOpenInventory()) != prompt || !canRename(player, prompt)) {
+            return;
+        }
+        if (selection.input().isBlank()) {
             player.sendMessage(ChatColor.RED + plugin.message("rename-prompt-empty",
                     "Respawn point name cannot be empty."));
             return;
         }
 
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            if (!player.isOnline() || player.getOpenInventory() != view || !isCurrentPrompt(player, prompt)
-                    || !canRename(player, prompt)) {
-                return;
-            }
-            RENAME_PROMPTS.remove(player.getUniqueId());
-            clearRenameAnvilItems(view);
-            player.closeInventory();
-            cleanPlayerRenameItems(player);
-            handleRenameInput(player, prompt, input);
-        });
+        RENAME_PROMPTS.remove(player.getUniqueId());
+        clearRenameAnvilItems(prompt.anvilView());
+        player.closeInventory();
+        cleanPlayerRenameItems(player);
+        handleRenameInput(player, prompt, selection.input());
     }
 
     @EventHandler
     public void onAnvilClose(InventoryCloseEvent event) {
+        javaClicks.discard(event.getView());
         if (!(event.getInventory() instanceof AnvilInventory)) {
             return;
         }
@@ -215,16 +244,22 @@ public class BedMenuInputListener implements Listener {
         if (prompt == null) {
             return;
         }
-        RENAME_PROMPTS.remove(player.getUniqueId());
-
+        UUID playerId = player.getUniqueId();
+        RENAME_PROMPTS.remove(playerId);
+        CLOSED_ANVILS.put(playerId, prompt);
         clearRenameAnvilItems(event.getInventory());
+        boolean openingAnotherView = event.getReason() == InventoryCloseEvent.Reason.OPEN_NEW;
         Bukkit.getScheduler().runTask(plugin, () -> {
-            if (!player.isOnline() || RENAME_PROMPTS.containsKey(player.getUniqueId())) {
+            if (CLOSED_ANVILS.get(playerId) != prompt) {
                 return;
             }
-
+            CLOSED_ANVILS.remove(playerId);
+            if (!player.isOnline() || !player.isConnected() || RENAME_PROMPTS.containsKey(playerId)) {
+                return;
+            }
             cleanPlayerRenameItems(player);
-            if (!canRename(player, prompt)) {
+            if (openingAnotherView || player.getOpenInventory().getTopInventory().getType() != InventoryType.CRAFTING
+                    || !canRename(player, prompt)) {
                 return;
             }
             player.sendMessage(ChatColor.YELLOW + plugin.message("rename-prompt-cancelled", "Renaming cancelled."));
@@ -235,6 +270,7 @@ public class BedMenuInputListener implements Listener {
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
+        CLOSED_ANVILS.remove(playerId);
         RenamePrompt prompt = RENAME_PROMPTS.remove(playerId);
         if (prompt != null) {
             plugin.getBedrockMenus().close(playerId, prompt);
@@ -440,6 +476,9 @@ public class BedMenuInputListener implements Listener {
                 && item.hasItemMeta()
                 && item.getItemMeta().getPersistentDataContainer()
                         .has(PluginKeys.renameAnvilItem(), PersistentDataType.BOOLEAN);
+    }
+
+    private record RenameSelection(RenamePrompt prompt, String input) {
     }
 
     private record RenamePrompt(UUID ownerId, String bedUuid, int returnPage, String currentName, AnvilView anvilView) {

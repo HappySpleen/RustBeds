@@ -1,5 +1,6 @@
 package me.happy.rustbeds.gui;
 
+import me.happy.rustbeds.gui.BedrockMenus.Delivery;
 import org.bukkit.Bukkit;
 import org.geysermc.api.connection.Connection;
 import org.geysermc.floodgate.api.FloodgateApi;
@@ -9,10 +10,11 @@ import org.geysermc.geyser.api.connection.GeyserConnection;
 import java.lang.reflect.Method;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
-record BedrockFormTransport(Class<?> apiType, Object api, UUID target, Runnable close) {
+record BedrockFormTransport(Class<?> apiType, Object api, UUID target, Runnable close, Consumer<Throwable> onFailure) {
     private static final String CUMULUS = "org.geysermc.cumulus.";
 
     private static final ClassValue<FormApi> FORM_APIS = new ClassValue<>() {
@@ -49,48 +51,93 @@ record BedrockFormTransport(Class<?> apiType, Object api, UUID target, Runnable 
         }
     }
 
-    static BedrockFormTransport find(UUID playerId) {
-        if (Bukkit.getPluginManager().isPluginEnabled("Geyser-Spigot")) {
-            GeyserApi geyser = GeyserApi.api();
-            GeyserConnection connection = geyser == null ? null : geyser.connectionByUuid(playerId);
-            if (connection != null) {
-                return new BedrockFormTransport(Connection.class, connection, null, () -> connection.closeForm());
+    static Lookup find(UUID playerId, BiConsumer<String, Throwable> onFailure) {
+        boolean failed = false;
+        try {
+            if (Bukkit.getPluginManager().isPluginEnabled("Geyser-Spigot")) {
+                BedrockFormTransport client = findGeyser(playerId, failure -> onFailure.accept("Geyser-Spigot", failure));
+                if (client != null) {
+                    return new Lookup(client, false);
+                }
             }
+        } catch (RuntimeException | LinkageError e) {
+            onFailure.accept("Geyser-Spigot", e);
+            failed = true;
         }
 
-        if (Bukkit.getPluginManager().isPluginEnabled("floodgate")) {
-            FloodgateApi floodgate = FloodgateApi.getInstance();
-            if (floodgate != null && floodgate.isFloodgatePlayer(playerId)) {
-                return new BedrockFormTransport(FloodgateApi.class, floodgate, playerId,
-                        () -> floodgate.closeForm(playerId));
+        try {
+            if (Bukkit.getPluginManager().isPluginEnabled("floodgate")) {
+                BedrockFormTransport client = findFloodgate(playerId, failure -> onFailure.accept("floodgate", failure));
+                if (client != null) {
+                    return new Lookup(client, false);
+                }
             }
+        } catch (RuntimeException | LinkageError e) {
+            onFailure.accept("floodgate", e);
+            failed = true;
         }
 
-        return null;
+        return new Lookup(null, failed);
     }
 
-    boolean sendChoices(String title, String content, List<Button> buttons, IntConsumer onSelect,
-            Runnable onClose) throws ReflectiveOperationException {
-        // Each provider builds its forms with the Cumulus classes visible to its own API.
-        FormApi forms = FORM_APIS.get(apiType);
-        Object builder = forms.simple().invoke(null);
-        forms.content().invoke(builder, content);
-        for (Button button : buttons) {
-            if (button.imagePath() == null) {
-                forms.button().invoke(builder, button.text());
-            } else {
-                forms.imageButton().invoke(builder, button.text(), forms.pathImageType(), button.imagePath());
-            }
+    private static BedrockFormTransport findGeyser(UUID playerId, Consumer<Throwable> onFailure) {
+        GeyserApi geyser = GeyserApi.api();
+        if (geyser == null) {
+            throw new IllegalStateException("Geyser's API is unavailable");
         }
-        return send(forms, builder, title, forms.clickedButtonId(), value -> onSelect.accept((int) value), onClose);
+        GeyserConnection connection = geyser.connectionByUuid(playerId);
+        return connection == null ? null : new BedrockFormTransport(Connection.class, connection, null,
+                () -> connection.closeForm(), onFailure);
     }
 
-    boolean sendRename(String title, String label, String currentName, Consumer<String> onSubmit,
-            Runnable onClose) throws ReflectiveOperationException {
-        FormApi forms = FORM_APIS.get(apiType);
-        Object builder = forms.custom().invoke(null);
-        forms.input().invoke(builder, label, "", currentName);
-        return send(forms, builder, title, forms.asInput(), value -> onSubmit.accept((String) value), onClose, 0);
+    private static BedrockFormTransport findFloodgate(UUID playerId, Consumer<Throwable> onFailure) {
+        FloodgateApi floodgate = FloodgateApi.getInstance();
+        if (floodgate == null) {
+            throw new IllegalStateException("Floodgate's API is unavailable");
+        }
+        return !floodgate.isFloodgatePlayer(playerId) ? null : new BedrockFormTransport(FloodgateApi.class, floodgate,
+                playerId, () -> floodgate.closeForm(playerId), onFailure);
+    }
+
+    Delivery sendChoices(String title, String content, List<Button> buttons, IntConsumer onSelect, Runnable onClose) {
+        return deliver(forms -> {
+            Object builder = forms.simple().invoke(null);
+            forms.content().invoke(builder, content);
+            for (Button button : buttons) {
+                if (button.imagePath() == null) {
+                    forms.button().invoke(builder, button.text());
+                } else {
+                    forms.imageButton().invoke(builder, button.text(), forms.pathImageType(), button.imagePath());
+                }
+            }
+            return send(forms, builder, title, forms.clickedButtonId(), value -> onSelect.accept((int) value), onClose);
+        });
+    }
+
+    Delivery sendRename(String title, String label, String currentName, Consumer<String> onSubmit, Runnable onClose) {
+        return deliver(forms -> {
+            Object builder = forms.custom().invoke(null);
+            forms.input().invoke(builder, label, "", currentName);
+            return send(forms, builder, title, forms.asInput(), value -> onSubmit.accept((String) value), onClose, 0);
+        });
+    }
+
+    private Delivery deliver(FormSender sender) {
+        try {
+            // Bind the form builders in the receiving provider's classloader.
+            return sender.send(FORM_APIS.get(apiType)) ? Delivery.SENT : Delivery.FAILED;
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
+            onFailure.accept(e);
+            return Delivery.FAILED;
+        }
+    }
+
+    void closeForm() {
+        try {
+            close.run();
+        } catch (LinkageError | RuntimeException e) {
+            onFailure.accept(e);
+        }
     }
 
     private boolean send(FormApi forms, Object builder, String title, Method readResult,
@@ -117,6 +164,17 @@ record BedrockFormTransport(Class<?> apiType, Object api, UUID target, Runnable 
         Button(String text, Runnable action) {
             this(text, null, action);
         }
+    }
+
+    record Lookup(BedrockFormTransport client, boolean failed) {
+        Delivery unavailableDelivery() {
+            return failed ? Delivery.FAILED : Delivery.UNSUPPORTED;
+        }
+    }
+
+    @FunctionalInterface
+    private interface FormSender {
+        boolean send(FormApi forms) throws ReflectiveOperationException;
     }
 
     private record FormApi(Method sendForm, Method title, Method validResultHandler,

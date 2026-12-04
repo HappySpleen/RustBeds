@@ -3,7 +3,7 @@ version: '${project.version}'
 main: me.happy.rustbeds.RustBeds
 api-version: '26.3'
 load: STARTUP
-softdepend: [Geyser-Spigot, floodgate]
+softdepend: [Geyser-Spigot, floodgate, Multiverse-Core]
 authors: [HappySpleen]
 description: A plugin that lets players choose which saved respawn point to use.
 website: https://github.com/HappySpleen
@@ -24,5 +24,5 @@ permissions:
     description: Legacy alias for rustbeds.maxcount.*
     default: false
   multiplebedspawn.admin:
-    description: Legacy alias for rustbeds.admin
-    default: op
+    description: Grants RustBeds admin access when rustbeds.admin is unset
+    default: false

@@ -39,45 +39,42 @@ public final class BedBlockStore implements AutoCloseable {
         }
     }
 
-    String readUuid(Block bedHead) throws SQLException {
-        return readUuid(bedHead.getWorld().key(), bedHead.getX(), bedHead.getY(), bedHead.getZ());
+    synchronized String readUuid(Block bedHead) throws SQLException {
+        return readUuid(connection, bedHead);
     }
 
-    String getOrCreateUuid(Block bedHead, String generatedUuid) throws SQLException {
-        Key world = bedHead.getWorld().key();
-        int x = bedHead.getX();
-        int y = bedHead.getY();
-        int z = bedHead.getZ();
-        insert(world, x, y, z, generatedUuid);
-        return readUuid(world, x, y, z);
+    static void bind(Connection db, Block bedHead, String uuid) throws SQLException {
+        if (insert(db, bedHead.getWorld().key(), bedHead.getX(), bedHead.getY(), bedHead.getZ(), uuid) != 1) {
+            throw new SQLException("Could not bind bed UUID at " + bedHead.getLocation());
+        }
     }
 
     // The data fixer may call this from a chunk worker. Keep the statement small,
     // persist before conversion finishes, and never access the world under the database lock.
     public synchronized void bind(Key world, int x, int y, int z, String uuid) {
         try {
-            insert(world, x, y, z, uuid);
+            insert(connection, world, x, y, z, uuid);
         } catch (SQLException exception) {
             throw new IllegalStateException("Could not store bed UUID " + uuid + " in " + world, exception);
         }
     }
 
-    private synchronized void insert(Key world, int x, int y, int z, String uuid) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("""
+    private static int insert(Connection db, Key world, int x, int y, int z, String uuid) throws SQLException {
+        try (PreparedStatement statement = db.prepareStatement("""
                 INSERT INTO bed_blocks (world_key, x, y, z, bed_uuid) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT DO NOTHING
                 """)) {
             setPosition(statement, world, x, y, z);
             statement.setString(5, uuid);
-            statement.executeUpdate();
+            return statement.executeUpdate();
         }
     }
 
-    private synchronized String readUuid(Key world, int x, int y, int z) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("""
+    static String readUuid(Connection db, Block bedHead) throws SQLException {
+        try (PreparedStatement statement = db.prepareStatement("""
                 SELECT bed_uuid FROM bed_blocks WHERE world_key = ? AND x = ? AND y = ? AND z = ?
                 """)) {
-            setPosition(statement, world, x, y, z);
+            setPosition(statement, bedHead.getWorld().key(), bedHead.getX(), bedHead.getY(), bedHead.getZ());
             try (var rows = statement.executeQuery()) {
                 return rows.next() ? rows.getString(1) : null;
             }

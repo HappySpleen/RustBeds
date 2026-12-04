@@ -3,7 +3,7 @@
 config-version: 11
 
 # Language file to load from src/main/resources/languages.
-# Falls back to enUS if the selected file is missing.
+# Defaults to enUS when omitted. Specify a bundled language code.
 # Current bundled options include: enUS, deDE, esES, frFR, ptBR, ruRU, svSE, zhCH.
 lang: "enUS"
 
@@ -15,13 +15,14 @@ update-checker:
   enabled: true
   # Modrinth project ID or slug to check.
   modrinth-project: "rustbeds"
-  # If true, players with rustbeds.admin or multiplebedspawn.admin see update notices in chat.
+  # If true, players with RustBeds admin access see update notices in chat.
   notify-admins: true
 
 # Maximum number of saved beds per player.
-# Hard-capped to 53 by the plugin.
+# Allowed range: 0 to 53.
 # Players with rustbeds.maxcount.<num> can override this per permission.
 # Legacy multiplebedspawn.maxcount.<num> still works for upgrades.
+# Player share/transfer acceptance uses this quota. Authorized admin grants bypass it.
 max-beds: 15
 
 # Cooldown in seconds before the same saved bed can be used again.
@@ -32,7 +33,9 @@ bed-cooldown: 120
 
 # World filters for where the plugin is active.
 # Leave both empty to allow the plugin in every world it supports.
-# If both are used, a world must be in allowlist and not in denylist.
+# World names are case-insensitive. If both lists are used, denylist takes precedence.
+# These filters apply to the resolved respawn world and to player saved-point menus and destinations.
+# Disabling a world keeps saved ownership. The audit log marks explicit staff teleports through these filters.
 denylist: []
 allowlist: []
 
@@ -51,7 +54,7 @@ audit-log:
   # If true, audit entries include the saved spawn location.
   include-spawn-coordinates: true
   # Decimal places used for spawn coordinates. Block locations are always whole numbers.
-  # Values lower than 0 become 0, and values above 6 become 6.
+  # Allowed range: 0 to 6.
   coordinate-decimals: 2
   # If true, readable audit entries end with a divider line.
   # JSON and logfmt formats stay single-line for ingestion.
@@ -69,17 +72,18 @@ backups:
     # bundled defaults instead of merging old values.
     fresh-on-version-change: false
   database:
-    # If true, RustBeds backs up respawn-points.db once before a new plugin
-    # version opens and updates the database.
+    # Require a verified SQLite backup before a new plugin version opens the database.
+    # RustBeds stops enabling if the required backup fails.
     backup-before-update: true
-    # Number of days between automatic respawn-points.db backups.
+    # Number of server-local calendar days between automatic respawn-points.db backups.
+    # RustBeds checks once per minute while the server is running.
     # Set to 0 to disable scheduled database backups.
     backup-interval-days: 0
     # Number of scheduled database backups to keep when backup-interval-days is enabled.
     # Update-version backups are not removed by this limit.
     max-scheduled-backups: 7
 
-# If true, players can view and use saved beds from every saved world.
+# If true, players can view and use saved beds from every enabled world.
 # If false, they only see beds from the world they are currently respawning in.
 # With linked worlds, saved points in unloaded worlds still count toward max-beds.
 link-worlds: true
@@ -99,18 +103,19 @@ bedrock-details-layout-pack: false
 # Disable this if you want the menu to open at ground level instead.
 spawn-on-sky: true
 
-# Delay before opening the respawn menu after death.
+# Delay before displaying the respawn menu after death. Sky protection starts at respawn.
 # 20 ticks = 1 second.
 # Useful if another plugin or client timing conflicts with opening instantly.
-# Negative values behave like 0.
+# Use a non-negative whole number.
 respawn-menu-open-delay-ticks: 2
 
 # Delay before sending queued offline destroyed-bed or destroyed-anchor messages
 # after the owner logs in.
-# 20 ticks = 1 second. Negative values behave like 0.
+# 20 ticks = 1 second. Use a non-negative whole number.
 offline-respawn-point-destroyed-message-delay-ticks: 140
 
-# How long the respawn menu stays open before the plugin auto-respawns the player.
+# How long the player can choose after the first respawn menu or form opens.
+# Reopening or switching pages keeps the original deadline.
 # On timeout, it tries the player's primary bed first, then falls back to normal spawn.
 # 0 does not disable the timeout; the code clamps this to at least 1 tick.
 respawn-menu-timeout-seconds: 30
@@ -118,20 +123,20 @@ respawn-menu-timeout-seconds: 30
 # Safe-location search used before teleporting to a saved respawn point.
 # Higher search values can make respawn-menu refreshes more expensive.
 safe-location-search:
-  # Whole-block radius around the registered bed or anchor.
+  # Candidate block columns on either side of the bed or anchor. Allowed range: 0 to 4.
   horizontal-radius-blocks: 2
-  # Vertical radius above and below the preferred spawn position, in blocks.
+  # Vertical radius above and below the preferred spawn position. Allowed range: 0 to 2.
   # 0.5 searches half a block above and below the preferred position.
   vertical-radius-blocks: 0.5
-  # Required collision-free space above the candidate respawn position, in blocks.
-  required-space-height-blocks: 1.5
+  # Required clearance over supporting ground. Allowed range: 1.8 to 4 blocks.
+  required-space-height-blocks: 1.8
 
 # If true, a player cannot register a bed that is already owned by someone else.
 # Useful for survival servers where each physical bed should belong to one player.
 exclusive-bed: true
 
 # If true, the manage menu adds a share action so players can invite another
-# known player to accept a saved respawn point.
+# known player to accept a saved respawn point. Turning it off also blocks acceptance.
 bed-sharing: true
 
 # How long a player share request can wait before it expires.
@@ -156,6 +161,6 @@ run-command-as-player: true
 
 # Teleport provider used by plugin teleports.
 # "vanilla" uses Bukkit teleport.
-# "multiverse" uses the Multiverse-Core mv tp command and falls back to vanilla
-# if Multiverse-Core is missing or the command fails.
+# "multiverse" uses the Multiverse-Core 5 API for an exact destination.
+# Vanilla is used when the Multiverse API is unavailable.
 teleport-provider: "vanilla"

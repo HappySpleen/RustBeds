@@ -13,13 +13,14 @@ import me.happy.rustbeds.utils.BackupManager;
 import me.happy.rustbeds.utils.BedBlockStore;
 import me.happy.rustbeds.utils.PlayerBedStore;
 import me.happy.rustbeds.utils.RespawnAnchorStore;
+import me.happy.rustbeds.utils.RespawnSafetyUtils;
 import me.happy.rustbeds.utils.UpdateChecker;
 
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
-import org.bukkit.configuration.Configuration;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.InvalidConfigurationException;
+import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.command.CommandSender;
 import org.bukkit.permissions.Permissible;
@@ -28,14 +29,16 @@ import org.bukkit.plugin.java.JavaPlugin;
 import java.io.*;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
+import java.util.Locale;
 import java.util.Set;
 import java.util.logging.Level;
 import java.util.stream.Stream;
@@ -53,7 +56,7 @@ public final class RustBeds extends JavaPlugin {
     private static final double OLD_DEFAULT_SAFE_LOCATION_VERTICAL_RADIUS = 0.375D;
     private static final double OLD_DEFAULT_SAFE_LOCATION_REQUIRED_SPACE_HEIGHT = 1.625D;
     private static final double DEFAULT_SAFE_LOCATION_VERTICAL_RADIUS = 0.5D;
-    private static final double DEFAULT_SAFE_LOCATION_REQUIRED_SPACE_HEIGHT = 1.5D;
+    private static final double DEFAULT_SAFE_LOCATION_REQUIRED_SPACE_HEIGHT = 1.8D;
     private static final double CONFIG_DOUBLE_EPSILON = 0.0000001D;
     private static final List<String> LEGACY_DATA_FILES = List.of(
             CONFIG_FILE_NAME,
@@ -74,7 +77,7 @@ public final class RustBeds extends JavaPlugin {
     public static final String MAXCOUNT_PERMISSION_PREFIX = "rustbeds.maxcount.";
     public static final String LEGACY_MAXCOUNT_PERMISSION_PREFIX = "multiplebedspawn.maxcount.";
 
-    private Configuration messages;
+    private volatile RuntimeSettings settings;
     private BackupManager backupManager;
     private PlayerBedStore playerBedStore;
     private BedBlockStore bedBlockStore;
@@ -88,12 +91,19 @@ public final class RustBeds extends JavaPlugin {
     public void onEnable() {
         instance = this;
 
-        migrateLegacyDataFolder();
         backupManager = new BackupManager(this);
-        initializeConfig();
-        createLanguageConfig();
-        MetricsBootstrap.start(this);
-        backupManager.runStartupDatabaseBackups();
+        migrateLegacyDataFolder();
+        try {
+            settings = initializeConfig();
+        } catch (IOException | SecurityException exception) {
+            throw new IllegalStateException("Could not activate RustBeds settings. " + exception.getMessage(), exception);
+        }
+        try {
+            backupManager.requirePreUpgradeDatabaseBackup();
+        } catch (IOException | SecurityException exception) {
+            throw new IllegalStateException("Required pre-upgrade database backup failed. RustBeds will not open "
+                    + "or migrate its database. " + exception.getMessage(), exception);
+        }
         try {
             bedBlockStore = new BedBlockStore(getDataFolder());
         } catch (SQLException exception) {
@@ -102,6 +112,9 @@ public final class RustBeds extends JavaPlugin {
         getServer().getPluginManager().registerEvents(new LegacyBedMigrationListener(bedBlockStore), this);
         playerBedStore = new PlayerBedStore(this);
         respawnAnchorStore = new RespawnAnchorStore(this);
+        backupManager.recordDatabaseVersion();
+        backupManager.configureScheduledDatabaseBackups();
+        MetricsBootstrap.start(this);
         AuditLog.initialize(this);
         updateChecker = new UpdateChecker(this);
         bedrockMenus = new BedrockMenus(this);
@@ -151,9 +164,18 @@ public final class RustBeds extends JavaPlugin {
         return getFile().getName();
     }
 
-    // get message of selected language
+    @Override
+    public FileConfiguration getConfig() {
+        RuntimeSettings active = settings;
+        if (active == null) {
+            throw new IllegalStateException("RustBeds settings have not been activated");
+        }
+        return active.config();
+    }
+
     public String getMessages(String path) {
-        return this.messages.getString(path);
+        RuntimeSettings active = settings;
+        return active == null ? null : active.messages().getString(path);
     }
 
     public String message(String path, String fallback) {
@@ -181,9 +203,11 @@ public final class RustBeds extends JavaPlugin {
     }
 
     public boolean isWorldEnabled(String worldName) {
+        String name = worldName.toLowerCase(Locale.ROOT);
         List<String> denylist = getConfig().getStringList("denylist");
         List<String> allowlist = getConfig().getStringList("allowlist");
-        return !denylist.contains(worldName) && (allowlist.contains(worldName) || allowlist.isEmpty());
+        return denylist.stream().noneMatch(world -> name.equals(world.toLowerCase(Locale.ROOT)))
+                && (allowlist.isEmpty() || allowlist.stream().anyMatch(world -> name.equals(world.toLowerCase(Locale.ROOT))));
     }
 
     public long getOfflineRespawnPointDestroyedMessageDelayTicks() {
@@ -212,21 +236,23 @@ public final class RustBeds extends JavaPlugin {
     }
 
     public int getSafeLocationHorizontalRadiusBlocks() {
-        return Math.max(0, getConfig().getInt("safe-location-search.horizontal-radius-blocks", 2));
+        double radius = getConfig().getDouble("safe-location-search.horizontal-radius-blocks", 2);
+        return Double.isFinite(radius) ? RespawnSafetyUtils.boundedHorizontalRadius((int) radius) : 2;
     }
 
     public double getSafeLocationVerticalRadiusBlocks() {
-        return Math.max(0.0D, getConfig().getDouble(SAFE_LOCATION_VERTICAL_RADIUS_PATH,
+        return RespawnSafetyUtils.boundedVerticalRadius(getConfig().getDouble(SAFE_LOCATION_VERTICAL_RADIUS_PATH,
                 DEFAULT_SAFE_LOCATION_VERTICAL_RADIUS));
     }
 
     public double getSafeLocationRequiredSpaceHeightBlocks() {
-        return Math.max(0.0625D, getConfig().getDouble(SAFE_LOCATION_REQUIRED_SPACE_HEIGHT_PATH,
+        return RespawnSafetyUtils.boundedClearance(getConfig().getDouble(SAFE_LOCATION_REQUIRED_SPACE_HEIGHT_PATH,
                 DEFAULT_SAFE_LOCATION_REQUIRED_SPACE_HEIGHT));
     }
 
     public boolean hasAdminPermission(CommandSender sender) {
-        return sender.hasPermission(ADMIN_PERMISSION) || sender.hasPermission(LEGACY_ADMIN_PERMISSION);
+        return sender.hasPermission(ADMIN_PERMISSION)
+                || (!sender.isPermissionSet(ADMIN_PERMISSION) && sender.hasPermission(LEGACY_ADMIN_PERMISSION));
     }
 
     public boolean hasSkipCooldownPermission(Permissible permissible) {
@@ -234,19 +260,66 @@ public final class RustBeds extends JavaPlugin {
                 || permissible.hasPermission(LEGACY_SKIP_COOLDOWN_PERMISSION);
     }
 
-    public void reloadPluginSettings() {
-        initializeConfig();
-        createLanguageConfig();
-        playerBedStore.reload();
-        respawnAnchorStore.reload();
-        AuditLog.initialize(this);
+    @Override
+    public void reloadConfig() {
+        try {
+            reloadPluginSettings();
+        } catch (IOException exception) {
+            throw new IllegalStateException(exception.getMessage(), exception);
+        }
+    }
+
+    public void reloadPluginSettings() throws IOException {
+        RuntimeSettings previous = settings;
+        if (previous == null) {
+            throw new IOException("RustBeds has no active settings. Check the startup error in the server log");
+        }
+        RuntimeSettings candidate;
+        try {
+            candidate = initializeConfig();
+        } catch (SecurityException exception) {
+            throw new IOException("Could not access config.yml. Check the server file permissions", exception);
+        }
+        try {
+            playerBedStore.reload();
+            respawnAnchorStore.reload();
+        } catch (RuntimeException exception) {
+            throw new IOException("Could not reload the SQLite stores. Check respawn-points.db and the server log", exception);
+        }
+
+        settings = candidate;
+        try {
+            refreshSettingsServices();
+        } catch (RuntimeException exception) {
+            settings = previous;
+            try {
+                refreshSettingsServices();
+            } catch (RuntimeException restoreFailure) {
+                exception.addSuppressed(restoreFailure);
+            }
+            throw new IOException("Could not apply the settings to RustBeds services. See the server log", exception);
+        }
+        if (!previous.config().getStringList("allowlist").equals(candidate.config().getStringList("allowlist"))
+                || !previous.config().getStringList("denylist").equals(candidate.config().getStringList("denylist"))
+                || previous.config().getBoolean("link-worlds") != candidate.config().getBoolean("link-worlds")) {
+            RespawnMenuHandler.refreshWorldPolicyViews();
+        }
+    }
+
+    private void refreshSettingsServices() {
+        backupManager.configureScheduledDatabaseBackups();
         if (updateChecker != null) {
             updateChecker.reload();
         }
+        AuditLog.initialize(this);
     }
 
     @Override
     public void onDisable() {
+        if (backupManager != null) {
+            backupManager.stopScheduledDatabaseBackups();
+        }
+        RespawnMenuHandler.shutdown();
         if (updateChecker != null) {
             updateChecker.shutdown();
         }
@@ -265,15 +338,25 @@ public final class RustBeds extends JavaPlugin {
         }
     }
 
-    private void createLanguageConfig() {
-        String lang = this.getConfig().getString("lang");
-        InputStream input;
-        try { // tries getting selected languages
-            input = getClass().getClassLoader().getResourceAsStream("languages/{key}.yml".replace("{key}", lang));
-            this.messages = YamlConfiguration.loadConfiguration(new InputStreamReader(input));
-        } catch (Exception e) { // else sets enUS as default
-            input = getClass().getClassLoader().getResourceAsStream("languages/enUS.yml");
-            this.messages = YamlConfiguration.loadConfiguration(new InputStreamReader(input));
+    private RuntimeSettings validateRuntimeSettings(YamlConfiguration config) throws IOException {
+        RuntimeConfigValidation.validateBounds(config);
+        if (!(config.get("lang") instanceof String lang) || !lang.matches("[A-Za-z]{4}")) {
+            throw new IOException("lang in config.yml must be a bundled language code such as enUS");
+        }
+        String resource = "languages/" + lang + ".yml";
+        try (InputStream input = getResource(resource)) {
+            if (input == null) {
+                throw new IOException("lang in config.yml selects an unavailable language " + lang
+                        + ". Choose a bundled language code such as enUS");
+            }
+            String content = decodeYaml(input.readAllBytes(), resource);
+            var values = RuntimeConfigValidation.readMapping(content, resource);
+            for (var entry : values.entrySet()) {
+                if (!(entry.getKey() instanceof String) || !(entry.getValue() instanceof String)) {
+                    throw new IOException(resource + " must contain text message entries. Try choosing enUS");
+                }
+            }
+            return new RuntimeSettings(config, parseConfig(content, resource));
         }
     }
 
@@ -316,10 +399,19 @@ public final class RustBeds extends JavaPlugin {
         }
 
         try {
+            if (DATABASE_FILE_NAME.equals(fileName)) {
+                backupManager.importLegacyDatabase(source);
+                getLogger().info("Imported a verified snapshot of " + LEGACY_PLUGIN_FOLDER_NAME + "/" + fileName
+                        + " and kept the legacy database in place.");
+                return;
+            }
             Files.move(source, target);
             getLogger().info("Migrated " + fileName + " from plugins/"
                     + LEGACY_PLUGIN_FOLDER_NAME + " to plugins/" + getDataFolder().getName() + ".");
         } catch (IOException exception) {
+            if (DATABASE_FILE_NAME.equals(fileName)) {
+                throw new IllegalStateException("Could not import the legacy RustBeds database at " + source, exception);
+            }
             getLogger().warning("Could not migrate legacy " + fileName + " from "
                     + LEGACY_PLUGIN_FOLDER_NAME + ": " + exception.getMessage());
         }
@@ -344,55 +436,58 @@ public final class RustBeds extends JavaPlugin {
         }
     }
 
-    private void initializeConfig() {
-        if (backupManager == null) {
-            backupManager = new BackupManager(this);
+    private RuntimeSettings initializeConfig() throws IOException {
+        Path path = getDataFolder().toPath().resolve(CONFIG_FILE_NAME);
+        if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
+            return mergeConfigWithTemplate(path.toFile());
+        }
+        if (settings != null) {
+            throw new IOException("config.yml is missing. Restore it and run /beds reload again");
         }
 
-        File dataFolder = getDataFolder();
-        if (!dataFolder.exists() && !dataFolder.mkdirs()) {
-            getLogger().warning("Could not create plugin data folder at " + dataFolder.getAbsolutePath() + ".");
-        }
-
-        File configFile = new File(dataFolder, CONFIG_FILE_NAME);
-        try {
-            if (!configFile.exists()) {
-                saveDefaultConfig();
-            } else {
-                mergeConfigWithTemplate(configFile);
+        String content = readBundledConfigTemplate();
+        RuntimeSettings candidate = validateRuntimeSettings(parseConfig(content, "bundled config.yml"));
+        Files.createDirectories(path.getParent());
+        AtomicFileWrite.replace(path, staged -> {
+            AtomicFileWrite.writeAndSync(staged, content.getBytes(StandardCharsets.UTF_8));
+            if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("config.yml appeared while bundled defaults were being prepared");
             }
-        } catch (IOException | InvalidConfigurationException exception) {
-            getLogger().severe("Could not update config.yml: " + exception.getMessage());
-        }
-
-        reloadConfig();
+        });
+        return candidate;
     }
 
-    private void mergeConfigWithTemplate(File configFile) throws IOException, InvalidConfigurationException {
+    private RuntimeSettings mergeConfigWithTemplate(File configFile) throws IOException {
         Path path = configFile.toPath().toRealPath();
         byte[] previous = Files.readAllBytes(path);
-        String existingContent = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(previous)).toString();
-        YamlConfiguration existingConfig = loadConfigWithComments(existingContent);
+        String existingContent = decodeYaml(previous, CONFIG_FILE_NAME);
+        String bundledContent = readBundledConfigTemplate();
+        YamlConfiguration template = parseConfig(bundledContent, "bundled config.yml");
+        RuntimeConfigValidation.validateTypes(RuntimeConfigValidation.readMapping(existingContent, CONFIG_FILE_NAME),
+                template);
+        YamlConfiguration existingConfig = parseConfig(existingContent, CONFIG_FILE_NAME);
         ConfigVersionInfo configVersionInfo = readConfigVersionInfo(existingConfig);
         if (configVersionInfo.isNewerThan(CURRENT_CONFIG_VERSION)) {
+            existingConfig.setDefaults(template);
+            RuntimeSettings candidate = validateRuntimeSettings(existingConfig);
             getLogger().warning("config.yml version " + configVersionInfo.backupLabel()
                     + " is newer than this plugin supports (" + CURRENT_CONFIG_VERSION + "). Keeping it as written.");
-            return;
+            return candidate;
         }
 
         boolean upgrading = configVersionInfo.shouldUpdateTo(CURRENT_CONFIG_VERSION);
         boolean freshConfigRequested = upgrading && existingConfig.getBoolean(FRESH_CONFIG_ON_VERSION_CHANGE_PATH, false);
-        String updatedContent = readBundledConfigTemplate();
+        String updatedContent = bundledContent;
         if (!freshConfigRequested) {
-            YamlConfiguration mergedConfig = loadConfigWithComments(updatedContent);
-            copyConfiguredValues(existingConfig, mergedConfig);
-            copyCustomValues(existingConfig, mergedConfig);
-            applyConfigMigrations(configVersionInfo, mergedConfig);
-            mergedConfig.set("config-version", CURRENT_CONFIG_VERSION);
-            updatedContent = mergedConfig.saveToString();
+            copyConfiguredValues(existingConfig, template);
+            copyCustomValues(existingConfig, template);
+            applyConfigMigrations(configVersionInfo, template);
+            template.set("config-version", CURRENT_CONFIG_VERSION);
+            updatedContent = template.saveToString();
         }
+        RuntimeSettings candidate = validateRuntimeSettings(template);
         if (normalizeLineEndings(existingContent).equals(normalizeLineEndings(updatedContent))) {
-            return;
+            return candidate;
         }
 
         byte[] updated = updatedContent.getBytes(StandardCharsets.UTF_8);
@@ -420,6 +515,7 @@ public final class RustBeds extends JavaPlugin {
             getLogger().info("Updated config.yml version " + configVersionInfo.backupLabel()
                     + " to " + CURRENT_CONFIG_VERSION + " and applied new defaults.");
         }
+        return candidate;
     }
 
     private void validateStagedConfig(Path staged, byte[] expected) throws IOException {
@@ -427,13 +523,9 @@ public final class RustBeds extends JavaPlugin {
         if (!Arrays.equals(expected, actual)) {
             throw new IOException("The staged config.yml is incomplete");
         }
-        try {
-            YamlConfiguration candidate = loadConfigWithComments(new String(actual, StandardCharsets.UTF_8));
-            if (!candidate.isInt("config-version") || candidate.getInt("config-version") != CURRENT_CONFIG_VERSION) {
-                throw new IOException("The staged config.yml has an unexpected schema version");
-            }
-        } catch (InvalidConfigurationException exception) {
-            throw new IOException("The staged config.yml is not valid YAML", exception);
+        YamlConfiguration candidate = parseConfig(new String(actual, StandardCharsets.UTF_8), "staged config.yml");
+        if (!candidate.isInt("config-version") || candidate.getInt("config-version") != CURRENT_CONFIG_VERSION) {
+            throw new IOException("The staged config.yml has an unexpected schema version");
         }
     }
 
@@ -443,17 +535,31 @@ public final class RustBeds extends JavaPlugin {
         }
     }
 
-    private YamlConfiguration loadConfigWithComments(String content) throws InvalidConfigurationException {
+    private YamlConfiguration parseConfig(String content, String file) throws IOException {
         YamlConfiguration config = new YamlConfiguration();
         config.options().parseComments(true);
-        config.loadFromString(content);
+        try {
+            config.loadFromString(content);
+        } catch (InvalidConfigurationException exception) {
+            throw new IOException("Could not load " + file + " as a Bukkit configuration. See the server log", exception);
+        }
         return config;
     }
 
+    private String decodeYaml(byte[] bytes, String file) throws IOException {
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException exception) {
+            throw new IOException(file + " must be saved as UTF-8", exception);
+        }
+    }
+
     private String readBundledConfigTemplate() throws IOException {
-        try (InputStream inputStream = Objects.requireNonNull(getResource(CONFIG_FILE_NAME),
-                "Bundled config.yml is missing")) {
-            return new String(inputStream.readAllBytes(), StandardCharsets.UTF_8);
+        try (InputStream inputStream = getResource(CONFIG_FILE_NAME)) {
+            if (inputStream == null) {
+                throw new IOException("Bundled config.yml is missing. Check the RustBeds JAR");
+            }
+            return decodeYaml(inputStream.readAllBytes(), "bundled config.yml");
         }
     }
 
@@ -533,15 +639,18 @@ public final class RustBeds extends JavaPlugin {
         return content.replace("\r\n", "\n");
     }
 
-    private ConfigVersionInfo readConfigVersionInfo(YamlConfiguration config) {
+    private ConfigVersionInfo readConfigVersionInfo(YamlConfiguration config) throws IOException {
         if (!config.contains("config-version")) {
             return new ConfigVersionInfo(null, "missing");
         }
         Object value = config.get("config-version");
         if (value instanceof Integer || value instanceof Long || value instanceof BigInteger) {
-            return new ConfigVersionInfo(new BigInteger(value.toString()), value.toString());
+            BigInteger version = new BigInteger(value.toString());
+            if (version.signum() >= 0) {
+                return new ConfigVersionInfo(version, value.toString());
+            }
         }
-        return new ConfigVersionInfo(null, "invalid");
+        throw new IOException("config-version in config.yml must be a non-negative whole number");
     }
 
     private void sendFreshConfigReviewWarning() {
@@ -559,5 +668,8 @@ public final class RustBeds extends JavaPlugin {
         private boolean shouldUpdateTo(int currentConfigVersion) {
             return version == null || version.compareTo(BigInteger.valueOf(currentConfigVersion)) < 0;
         }
+    }
+
+    private record RuntimeSettings(YamlConfiguration config, YamlConfiguration messages) {
     }
 }

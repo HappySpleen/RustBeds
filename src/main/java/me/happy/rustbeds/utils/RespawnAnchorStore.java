@@ -42,34 +42,25 @@ public class RespawnAnchorStore implements AutoCloseable {
     }
 
     synchronized String readAnchorUuid(Location location) throws SQLException {
-        return readAnchorUuid(toLocationKey(location));
+        return readAnchorUuid(registryConnection(), location);
     }
 
-    private String readAnchorUuid(String locationKey) throws SQLException {
+    static String readAnchorUuid(Connection db, Location location) throws SQLException {
         String sql = "SELECT anchor_uuid FROM respawn_anchors WHERE location_key = ?";
-        try (PreparedStatement statement = registryConnection().prepareStatement(sql)) {
-            statement.setString(1, locationKey);
+        try (PreparedStatement statement = db.prepareStatement(sql)) {
+            statement.setString(1, toLocationKey(location));
             try (ResultSet resultSet = statement.executeQuery()) {
                 return resultSet.next() ? resultSet.getString("anchor_uuid") : null;
             }
         }
     }
 
-    synchronized String getOrCreateAnchorUuid(Location location, String generatedUuid) throws SQLException {
+    static void bind(Connection db, Location location, String uuid) throws SQLException {
         String locationKey = toLocationKey(location);
         if (locationKey == null) {
-            return null;
+            throw new SQLException("Missing anchor location");
         }
-
-        try (PreparedStatement statement = registryConnection().prepareStatement("""
-                INSERT INTO respawn_anchors (anchor_uuid, location_key) VALUES (?, ?)
-                ON CONFLICT DO NOTHING
-                """)) {
-            statement.setString(1, generatedUuid);
-            statement.setString(2, locationKey);
-            statement.executeUpdate();
-        }
-        return readAnchorUuid(locationKey);
+        insertBinding(db, uuid, locationKey);
     }
 
     private Connection registryConnection() throws SQLException {
@@ -79,7 +70,7 @@ public class RespawnAnchorStore implements AutoCloseable {
         return connection;
     }
 
-    private String toLocationKey(Location location) {
+    private static String toLocationKey(Location location) {
         if (location == null || location.getWorld() == null) {
             return null;
         }
@@ -203,12 +194,16 @@ public class RespawnAnchorStore implements AutoCloseable {
                 return;
             }
         }
-        try (PreparedStatement statement = connection.prepareStatement(
+        insertBinding(connection, binding.uuid(), binding.locationKey());
+    }
+
+    private static void insertBinding(Connection db, String uuid, String locationKey) throws SQLException {
+        try (PreparedStatement statement = db.prepareStatement(
                 "INSERT INTO respawn_anchors (anchor_uuid, location_key) VALUES (?, ?)")) {
-            statement.setString(1, binding.uuid());
-            statement.setString(2, binding.locationKey());
+            statement.setString(1, uuid);
+            statement.setString(2, locationKey);
             if (statement.executeUpdate() != 1) {
-                throw new SQLException("Could not insert legacy anchor " + binding.uuid());
+                throw new SQLException("Could not bind anchor UUID " + uuid);
             }
         }
     }

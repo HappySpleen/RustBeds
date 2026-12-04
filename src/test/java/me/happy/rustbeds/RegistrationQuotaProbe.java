@@ -1,22 +1,17 @@
 package me.happy.rustbeds;
 
-import com.destroystokyo.paper.event.player.PlayerSetSpawnEvent;
-import io.papermc.paper.block.bed.BedEnterAction;
-import io.papermc.paper.block.bed.BedEnterProblem;
 import io.papermc.paper.block.bed.BedRuleResult;
 import me.happy.rustbeds.gui.BedStatus;
+import me.happy.rustbeds.gui.BedMenuEntry;
 import me.happy.rustbeds.listeners.AdminBedsMenuHandler;
 import me.happy.rustbeds.listeners.BedDestroyedListener;
-import me.happy.rustbeds.listeners.PlayerGetsOnBedListener;
-import me.happy.rustbeds.listeners.PlayerSetSpawnListener;
-import me.happy.rustbeds.listeners.RespawnAnchorListener;
 import me.happy.rustbeds.listeners.RespawnMenuHandler;
 import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.utils.BedsUtils;
 import me.happy.rustbeds.utils.BedsUtils.Presence;
+import me.happy.rustbeds.utils.DatabaseBackupChecks;
 import me.happy.rustbeds.utils.LegacyImportChecks;
 import me.happy.rustbeds.utils.PlayerUtils;
-import net.kyori.adventure.text.Component;
 import net.kyori.adventure.util.TriState;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -28,10 +23,7 @@ import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.type.Bed;
 import org.bukkit.entity.Player;
-import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
-import org.bukkit.event.player.PlayerBedEnterEvent;
-import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -60,6 +52,8 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
             try {
                 runChecks();
                 getLogger().info("REGISTRATION_QUOTA_PROBE_PASSED");
+                RegistrationInteractionChecks.run(this, rustBeds, playerWorld);
+                getLogger().info("REGISTRATION_INTERACTION_PROBE_PASSED");
                 OwnershipTransactionChecks.run(rustBeds, playerWorld);
                 getLogger().info("OWNERSHIP_TRANSACTION_PROBE_PASSED");
                 SavedPointPersistenceChecks.run(rustBeds, playerWorld);
@@ -68,20 +62,75 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
                 getLogger().info("LEGACY_IMPORT_PROBE_PASSED");
                 ConfigMigrationChecks.run(rustBeds);
                 getLogger().info("CONFIG_MIGRATION_PROBE_PASSED");
+                RuntimeConfigChecks.run(rustBeds, playerWorld, Bukkit.getWorlds().get(1));
+                getLogger().info("RUNTIME_CONFIG_PROBE_PASSED");
+                DatabaseBackupChecks.run(rustBeds);
+                getLogger().info("DATABASE_BACKUP_PROBE_PASSED");
+                RespawnSafetyChecks.run(rustBeds, playerWorld);
+                getLogger().info("RESPAWN_SAFETY_PROBE_PASSED");
+                RespawnMenuBudgetChecks.run(rustBeds, playerWorld);
+                getLogger().info("RESPAWN_MENU_BUDGET_PROBE_PASSED");
                 InventoryDragChecks.run(this);
                 getLogger().info("INVENTORY_DRAG_PROBE_PASSED");
-                AdminPermissionChecks.run(this, rustBeds, playerWorld, this::finish);
+                ExplosionCleanupChecks.run(this, rustBeds, playerWorld, this::runOfflineNoticeChecks);
             } catch (Exception | AssertionError | LinkageError failure) {
                 finish(failure);
             }
         });
     }
 
-    private void finish(Throwable failure) {
+    private void runOfflineNoticeChecks(Throwable failure) {
         if (failure == null) {
-            getLogger().info("ADMIN_PERMISSION_PROBE_PASSED");
+            OfflineNoticeChecks.run(this, rustBeds, playerWorld, this::runAdminChecks);
         } else {
-            getLogger().log(Level.SEVERE, "RUSTBEDS_P0_PROBE_FAILED", failure);
+            finish(failure);
+        }
+    }
+
+    private void runAdminChecks(Throwable failure) {
+        if (failure == null) {
+            AdminPermissionChecks.run(this, rustBeds, playerWorld, this::finishAdminChecks);
+        } else {
+            finish(failure);
+        }
+    }
+
+    private void finishAdminChecks(Throwable failure) {
+        if (failure != null) {
+            finish(failure);
+            return;
+        }
+        getLogger().info("ADMIN_PERMISSION_PROBE_PASSED");
+        if (Bukkit.getPluginManager().isPluginEnabled("Multiverse-Core")) {
+            TeleportCompletionChecks.run(this, rustBeds, playerWorld, this::runUpdateCheckerChecks);
+        } else {
+            runUpdateCheckerChecks(null);
+        }
+    }
+
+    private void runRespawnSessionChecks(Throwable failure) {
+        if (failure == null) {
+            RespawnSessionChecks.run(this, rustBeds, playerWorld, this::finish);
+        } else {
+            finish(failure);
+        }
+    }
+
+    private void runUpdateCheckerChecks(Throwable failure) {
+        if (failure != null) {
+            finish(failure);
+            return;
+        }
+        try {
+            UpdateCheckerChecks.run(this, rustBeds, this::runRespawnSessionChecks);
+        } catch (Exception | AssertionError checkFailure) {
+            finish(checkFailure);
+        }
+    }
+
+    private void finish(Throwable failure) {
+        if (failure != null) {
+            getLogger().log(Level.SEVERE, "RUSTBEDS_PROBE_FAILED", failure);
         }
         Bukkit.shutdown();
     }
@@ -204,14 +253,15 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
     }
 
     private void requireUnavailableMenus(Player player, String uuid, BedData data) throws Exception {
-        var playerStatus = RespawnMenuHandler.class.getDeclaredMethod("resolveStatus", Player.class, String.class,
-                BedData.class);
+        var playerStatus = RespawnMenuHandler.class.getDeclaredMethod("createMenuEntry", Player.class, String.class,
+                BedData.class, int.class);
         playerStatus.setAccessible(true);
-        require(playerStatus.invoke(null, player, uuid, data) == BedStatus.UNVERIFIABLE,
-                "player menu marks unverifiable destinations unavailable");
-        var adminStatus = AdminBedsMenuHandler.class.getDeclaredMethod("resolveStatus", String.class, BedData.class);
+        var row = (BedMenuEntry) playerStatus.invoke(null, player, uuid, data, 1);
+        require(row.status() == BedStatus.UNVERIFIABLE && row.liveMaterial() == null && row.maxCharges() == 0,
+                "unavailable player menu rows omit live details");
+        var adminStatus = AdminBedsMenuHandler.class.getDeclaredMethod("resolveStatus", BedsUtils.PointInspection.class);
         adminStatus.setAccessible(true);
-        require(adminStatus.invoke(null, uuid, data) == BedStatus.UNVERIFIABLE,
+        require(adminStatus.invoke(null, BedsUtils.inspectRespawnPoint(data, uuid)) == BedStatus.UNVERIFIABLE,
                 "admin menu marks unverifiable destinations unavailable");
     }
 
@@ -225,37 +275,14 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
     }
 
     private void registerBed(Player player, Block bed) {
-        var enterAction = new BedEnterAction() {
-            @Override
-            public BedRuleResult canSleep() {
-                return BedRuleResult.ALLOWED;
-            }
-
-            @Override
-            public BedRuleResult canSetSpawn() {
-                return BedRuleResult.ALLOWED;
-            }
-
-            @Override
-            public BedEnterProblem problem() {
-                return null;
-            }
-
-            @Override
-            public Component errorMessage() {
-                return null;
-            }
-        };
-        new PlayerGetsOnBedListener(rustBeds).onPlayerGetOnBed(new PlayerBedEnterEvent(
-                player, bed, PlayerBedEnterEvent.BedEnterResult.OK, enterAction));
+        RegistrationInteractionChecks.bedEnter(player, bed, BedRuleResult.ALLOWED).callEvent();
     }
 
     private void registerAnchor(Player player, Block anchor) {
-        new RespawnAnchorListener(rustBeds).onPlayerInteract(new PlayerInteractEvent(player,
-                Action.RIGHT_CLICK_BLOCK, null, anchor, BlockFace.UP, EquipmentSlot.HAND));
-        var event = new PlayerSetSpawnEvent(player, PlayerSetSpawnEvent.Cause.RESPAWN_ANCHOR,
-                anchor.getLocation(), false, true, Component.empty());
-        new PlayerSetSpawnListener(rustBeds).onPlayerSetAnchorSpawn(event);
+        RegistrationInteractionChecks.chargeAnchor(anchor);
+        RegistrationInteractionChecks.anchorClick(player, anchor, EquipmentSlot.HAND).callEvent();
+        var event = RegistrationInteractionChecks.anchorSpawn(player, anchor.getLocation());
+        event.callEvent();
         require(event.isCancelled() && !event.willNotifyPlayer(), "anchor spawn remains managed by RustBeds");
     }
 

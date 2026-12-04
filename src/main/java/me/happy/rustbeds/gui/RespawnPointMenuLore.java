@@ -28,7 +28,7 @@ public final class RespawnPointMenuLore {
             lore.add(ChatColor.GRAY + entry.bedData().formatCoords());
             hasMetadata = true;
         }
-        if (entry.bedData().isRespawnAnchor()) {
+        if (entry.maxCharges() > 0) {
             lore.add(anchorChargesLine(plugin, entry));
             hasMetadata = true;
         }

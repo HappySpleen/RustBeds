@@ -36,6 +36,7 @@ import org.geysermc.cumulus.form.CustomForm;
 import org.geysermc.cumulus.form.Form;
 import org.geysermc.cumulus.form.SimpleForm;
 import testsupport.floodgate.FormProbeProvider;
+import testsupport.floodgate.FormProbeProvider.SendFailure;
 
 import static me.happy.rustbeds.RegistrationQuotaProbe.require;
 
@@ -50,7 +51,10 @@ final class AdminPermissionChecks {
     private final String pointId = UUID.randomUUID().toString();
     private final TestPlayer javaAdmin = new TestPlayer();
     private final TestPlayer bedrockAdmin = new TestPlayer();
+    private AdminBedsMenuHolder revokedMenu;
+    private InventoryView reopenedView;
     private Form staleForm;
+    private Form recoveredAdminMenu;
 
     private AdminPermissionChecks(JavaPlugin probe, RustBeds plugin, World world) {
         this.probe = probe;
@@ -60,6 +64,7 @@ final class AdminPermissionChecks {
         formProvider = (FormProbeProvider) Bukkit.getPluginManager().getPlugin("floodgate");
         formProvider.connect(bedrockAdmin.id);
         var bed = RegistrationQuotaProbe.placeBed(world, 36);
+        world.addPluginChunkTicket(bed.getX() >> 4, bed.getZ() >> 4, probe);
         plugin.getBedBlockStore().bind(world.key(), bed.getX(), bed.getY(), bed.getZ(), pointId);
         var points = new PlayerBedsData();
         points.getPlayerBedData().put(pointId, new BedData(BedData.RespawnPointType.BED, "Original",
@@ -71,10 +76,25 @@ final class AdminPermissionChecks {
     static void run(JavaPlugin probe, RustBeds plugin, World world, Consumer<Throwable> finish) {
         var checks = new AdminPermissionChecks(probe, plugin, world);
         var steps = new ArrayDeque<Step>(List.of(
+                () -> AdminPermissionPolicyChecks.run(plugin),
                 checks::javaMenus,
+                checks::javaRevokeTeleport,
+                checks::javaOpenGrant,
+                checks::javaRevokeGrant,
+                checks::javaCloseAndReopen,
+                checks::javaDisconnectWithQueuedClick,
+                checks::javaAuthorizedAfterReconnect,
+                checks::javaOpenGrantBeforeModeChange,
+                checks::javaChangeGrantMode,
+                checks::javaCheckChangedGrantMode,
+                checks::javaSelectUnknownGrantTarget,
+                checks::javaCheckUnknownGrantTarget,
+                checks::javaSelectOfflineTeleportTarget,
                 checks::javaRenameRevokedAfterClick,
                 checks::javaRenameRevokedAtCommit,
                 checks::javaRenameAuthorized,
+                checks::javaRenameCloseAndReopen,
+                checks::javaRenameReplacedByMenu,
                 checks::javaRenameCloseRevoked,
                 checks::bedrockOpenNested,
                 checks::bedrockRevokeNested,
@@ -85,6 +105,17 @@ final class AdminPermissionChecks {
                 checks::bedrockRenameReopen,
                 checks::bedrockRenameSubmit,
                 checks::bedrockRenameCommitted));
+        for (SendFailure failure : SendFailure.values()) {
+            steps.add(() -> checks.failAdminDelivery(failure));
+            steps.add(checks::verifyFailedAdminResponse);
+            steps.add(() -> checks.failRenameDelivery(failure));
+            steps.add(checks::verifyFailedRenameResponse);
+        }
+        steps.add(checks::failAdminLookup);
+        steps.add(checks::verifyFailedAdminResponse);
+        steps.add(checks::dismissAdminMenu);
+        steps.add(checks::dismissRenameForm);
+        steps.add(checks::verifyDismissedRename);
         checks.runStep(steps, finish);
     }
 
@@ -107,32 +138,111 @@ final class AdminPermissionChecks {
         AdminBedsMenuHandler.openOwnerMenu(javaAdmin.player, 0);
         require(javaAdmin.holder().getViewType() == ViewType.OWNER_LIST, "current alias opens the Java admin menu");
         openActions(javaAdmin);
+        InventoryView actionView = javaAdmin.view;
         adminClick(javaAdmin, 14);
-        require(javaAdmin.holder().getViewType() == ViewType.TELEPORT_TARGET_LIST, "Java nested teleport opens");
-        InventoryView teleport = javaAdmin.view;
-        javaAdmin.permission = null;
-        adminClick(javaAdmin, 49);
-        require(!javaAdmin.holder().isValid() && javaAdmin.denied(), "revoked nested teleport view invalidated");
-        javaAdmin.permission = RustBeds.LEGACY_ADMIN_PERMISSION;
-        adminClick(javaAdmin, 49);
-        require(javaAdmin.view == teleport, "permission restoration cannot replay the invalidated view");
+        adminClick(javaAdmin, 14);
+        adminClick(javaAdmin, 15);
+        require(javaAdmin.view == actionView, "rapid admin clicks keep the current view during the transaction");
+    }
 
+    private void javaRevokeTeleport() {
+        require(javaAdmin.holder().getViewType() == ViewType.TELEPORT_TARGET_LIST, "first admin selection wins");
+        revokedMenu = javaAdmin.holder();
+        adminClick(javaAdmin, 49);
+        javaAdmin.permission = null;
+    }
+
+    private void javaOpenGrant() {
+        require(!revokedMenu.isValid() && javaAdmin.denied(), "permission lost before dispatch invalidated admin view");
+        javaAdmin.permission = RustBeds.LEGACY_ADMIN_PERMISSION;
         openActions(javaAdmin);
         adminClick(javaAdmin, 15);
+    }
+
+    private void javaRevokeGrant() {
         require(javaAdmin.holder().getViewType() == ViewType.GRANT_TARGET_LIST, "legacy alias opens nested grant");
         javaAdmin.view.getTopInventory().setItem(0, recipientItem());
-        javaAdmin.permission = null;
+        revokedMenu = javaAdmin.holder();
         adminClick(javaAdmin, 0);
-        require(!javaAdmin.holder().isValid() && javaAdmin.denied(), "Java nested grant rejects revocation");
+        javaAdmin.permission = null;
+    }
+
+    private void javaCloseAndReopen() throws Exception {
+        require(!revokedMenu.isValid() && javaAdmin.denied(), "Java nested grant rejects revocation at dispatch");
         require(plugin.getPlayerBedStore().readOwnedPoint(recipient, pointId) == null, "Java denied grant wrote no owner");
 
         javaAdmin.permission = RustBeds.LEGACY_ADMIN_PERMISSION;
         openActions(javaAdmin);
         adminClick(javaAdmin, 12);
-        require(javaAdmin.teleports == 1, "authorized admin action executes using the legacy alias");
+        javaAdmin.close();
+        openActions(javaAdmin);
+        reopenedView = javaAdmin.view;
+    }
+
+    private void javaDisconnectWithQueuedClick() {
+        require(javaAdmin.view == reopenedView && javaAdmin.teleports == 0,
+                "the closed admin selection cannot teleport after reopening");
+        adminClick(javaAdmin, 12);
+        javaAdmin.connected = false;
+    }
+
+    private void javaAuthorizedAfterReconnect() {
+        require(javaAdmin.view == reopenedView && javaAdmin.teleports == 0,
+                "a stale connection does not dispatch an admin selection even if the UUID is online");
+        javaAdmin.connected = true;
+        adminClick(javaAdmin, 12);
+        adminClick(javaAdmin, 12);
+    }
+
+    private void javaOpenGrantBeforeModeChange() {
+        openActions(javaAdmin);
+        adminClick(javaAdmin, 15);
+    }
+
+    private void javaChangeGrantMode() {
+        require(javaAdmin.holder().getViewType() == ViewType.GRANT_TARGET_LIST, "opened the copy recipient list");
+        javaAdmin.view.getTopInventory().setItem(0, recipientItem());
+        adminClick(javaAdmin, 0);
+        plugin.getConfig().set("exclusive-bed", true);
+    }
+
+    private void javaCheckChangedGrantMode() throws Exception {
+        require(javaAdmin.holder().getViewType() == ViewType.ACTIONS
+                        && javaAdmin.messages.getLast().contains("settings have changed"),
+                "the stale copy view returns to actions after the mode changes");
+        require(plugin.getPlayerBedStore().readOwnedPoint(owner, pointId) != null
+                        && plugin.getPlayerBedStore().readOwnedPoint(recipient, pointId) == null,
+                "the old copy action does not transfer ownership");
+        plugin.getConfig().set("exclusive-bed", false);
+        adminClick(javaAdmin, 15);
+    }
+
+    private void javaSelectUnknownGrantTarget() {
+        require(javaAdmin.holder().getViewType() == ViewType.GRANT_TARGET_LIST, "opened a fresh grant view");
+        javaAdmin.view.getTopInventory().setItem(0, recipientItem());
+        adminClick(javaAdmin, 0);
+    }
+
+    private void javaCheckUnknownGrantTarget() throws Exception {
+        require(javaAdmin.holder().getViewType() == ViewType.ACTIONS
+                        && javaAdmin.messages.getLast().contains("Player not found"),
+                "a stale grant row cannot give a point to an unknown player");
+        require(plugin.getPlayerBedStore().readOwnedPoint(recipient, pointId) == null, "unknown target wrote no ownership");
+        adminClick(javaAdmin, 14);
+    }
+
+    private void javaSelectOfflineTeleportTarget() {
+        require(javaAdmin.holder().getViewType() == ViewType.TELEPORT_TARGET_LIST, "opened teleport target view");
+        javaAdmin.view.getTopInventory().setItem(0, recipientItem());
+        adminClick(javaAdmin, 0);
     }
 
     private void javaRenameRevokedAfterClick() throws Exception {
+        require(javaAdmin.teleports == 1, "the two authorized clicks dispatch a single teleport, got "
+                + javaAdmin.teleports + " after " + javaAdmin.messages);
+        require(javaAdmin.holder().getViewType() == ViewType.TELEPORT_TARGET_LIST
+                        && javaAdmin.messages.getLast().contains("Player not found"),
+                "the offline teleport target is rejected and the list is refreshed");
         javaAdmin.permission = RustBeds.ADMIN_PERMISSION;
         setAnvil(javaAdmin, "Denied Java name");
         renameClick(javaAdmin);
@@ -154,12 +264,35 @@ final class AdminPermissionChecks {
         javaAdmin.permission = RustBeds.LEGACY_ADMIN_PERMISSION;
         setAnvil(javaAdmin, "Authorized Java name");
         renameClick(javaAdmin);
+        javaAdmin.renameText = "Later text";
+        renameClick(javaAdmin);
+        requireName("Original");
+    }
+
+    private void javaRenameCloseAndReopen() throws Exception {
+        requireName("Authorized Java name");
+        setAnvil(javaAdmin, "Discarded old rename");
+        renameClick(javaAdmin);
+        javaAdmin.close();
+        setAnvil(javaAdmin, "Replacement prompt");
+        reopenedView = javaAdmin.view;
+    }
+
+    private void javaRenameReplacedByMenu() throws Exception {
+        requireName("Authorized Java name");
+        require(javaAdmin.view == reopenedView && prompts().containsKey(javaAdmin.id),
+                "the closed rename cannot submit or replace the new prompt");
+        renameClick(javaAdmin);
+        javaAdmin.close();
+        openActions(javaAdmin);
+        reopenedView = javaAdmin.view;
     }
 
     private void javaRenameCloseRevoked() throws Exception {
         requireName("Authorized Java name");
+        require(javaAdmin.view == reopenedView && !prompts().containsKey(javaAdmin.id),
+                "the cancelled rename cannot reopen over another menu");
         setAnvil(javaAdmin, "Cancelled Java name");
-        renameListener.onAnvilClose(new InventoryCloseEvent(javaAdmin.view));
         javaAdmin.close();
         javaAdmin.permission = null;
     }
@@ -243,6 +376,82 @@ final class AdminPermissionChecks {
         require(!prompts().containsKey(bedrockAdmin.id), "successful Bedrock rename consumed the token");
     }
 
+    private void failAdminDelivery(SendFailure failure) throws Exception {
+        bedrockAdmin.messages.clear();
+        formProvider.failNextSend(bedrockAdmin.id, failure);
+        openActions(bedrockAdmin);
+        requireAdminDeliveryFailure();
+        Form failed = formProvider.takeFailedForm(bedrockAdmin.id);
+        choose(bedrockAdmin, failed, "Rename point");
+        formProvider.respond(bedrockAdmin.id, failed, "");
+    }
+
+    private void failAdminLookup() throws Exception {
+        openActions(bedrockAdmin);
+        Form previous = formProvider.currentForm(bedrockAdmin.id);
+        bedrockAdmin.messages.clear();
+        formProvider.failLookup(bedrockAdmin.id);
+        AdminBedsMenuHandler.openOwnerMenu(bedrockAdmin.player, 0);
+        requireAdminDeliveryFailure();
+        choose(bedrockAdmin, previous, "Rename point");
+    }
+
+    private void requireAdminDeliveryFailure() {
+        require(formProvider.currentForm(bedrockAdmin.id) == null && bedrockAdmin.holder() == null,
+                "a failed admin form is closed");
+        require(bedrockAdmin.messages.size() == 1 && bedrockAdmin.messages.getFirst().contains("/beds admin"),
+                "a failed admin form shows how to retry");
+    }
+
+    private void verifyFailedAdminResponse() throws Exception {
+        requireAdminDeliveryFailure();
+        require(!prompts().containsKey(bedrockAdmin.id), "a late admin response did not open rename");
+    }
+
+    private void failRenameDelivery(SendFailure failure) throws Exception {
+        bedrockAdmin.messages.clear();
+        formProvider.failNextSend(bedrockAdmin.id, failure);
+        BedMenuInputListener.beginRenamePrompt(bedrockAdmin.player, owner, pointId, 0, "Authorized Bedrock name");
+        Form failed = formProvider.takeFailedForm(bedrockAdmin.id);
+        require(failed instanceof CustomForm && !prompts().containsKey(bedrockAdmin.id),
+                "a failed rename form invalidates its prompt");
+        recoveredAdminMenu = formProvider.currentForm(bedrockAdmin.id);
+        require(recoveredAdminMenu instanceof SimpleForm, "a failed rename returns to the admin action menu");
+        formProvider.respond(bedrockAdmin.id, failed, "[\"Late failed rename\"]");
+        formProvider.respond(bedrockAdmin.id, failed, "");
+    }
+
+    private void verifyFailedRenameResponse() throws Exception {
+        requireName("Authorized Bedrock name");
+        require(formProvider.currentForm(bedrockAdmin.id) == recoveredAdminMenu && !prompts().containsKey(bedrockAdmin.id),
+                "late rename callbacks left the recovered menu and prompt state intact");
+        require(bedrockAdmin.messages.size() == 1 && bedrockAdmin.messages.getFirst().contains("Choose Rename to try again"),
+                "a failed rename shows a retry message");
+    }
+
+    private void dismissAdminMenu() throws Exception {
+        bedrockAdmin.messages.clear();
+        openActions(bedrockAdmin);
+        formProvider.respond(bedrockAdmin.id, formProvider.currentForm(bedrockAdmin.id), "");
+    }
+
+    private void dismissRenameForm() throws Exception {
+        require(formProvider.currentForm(bedrockAdmin.id) == null && bedrockAdmin.messages.isEmpty(),
+                "dismissing admin silently closes the form");
+        BedMenuInputListener.beginRenamePrompt(bedrockAdmin.player, owner, pointId, 0, "Authorized Bedrock name");
+        Form rename = formProvider.currentForm(bedrockAdmin.id);
+        require(rename instanceof CustomForm, "a retry opens the rename form");
+        formProvider.respond(bedrockAdmin.id, rename, "");
+    }
+
+    private void verifyDismissedRename() throws Exception {
+        requireName("Authorized Bedrock name");
+        require(formProvider.currentForm(bedrockAdmin.id) instanceof SimpleForm && !prompts().containsKey(bedrockAdmin.id),
+                "dismissing rename clears the prompt and returns to its parent menu");
+        require(bedrockAdmin.messages.equals(List.of("Renaming cancelled.")), "rename dismissal shows cancellation");
+        probe.getLogger().info("BEDROCK_ADMIN_RENAME_DELIVERY_PROBE_PASSED");
+    }
+
     private void openActions(TestPlayer admin) {
         AdminBedsMenuHandler.openActionMenu(admin.player, owner, 0, pointId);
     }
@@ -258,7 +467,10 @@ final class AdminPermissionChecks {
     }
 
     private void choose(TestPlayer admin, String text) throws Exception {
-        Form form = formProvider.currentForm(admin.id);
+        choose(admin, formProvider.currentForm(admin.id), text);
+    }
+
+    private void choose(TestPlayer admin, Form form, String text) throws Exception {
         require(form instanceof SimpleForm, "expected a Bedrock choice form for " + text);
         var buttons = ((SimpleForm) form).buttons();
         for (int index = 0; index < buttons.size(); index++) {
@@ -308,8 +520,9 @@ final class AdminPermissionChecks {
                     }
                     default -> throw new UnsupportedOperationException(method.toString());
                 });
-        AnvilView view = (AnvilView) admin.view(anvil, input);
-        admin.view = view;
+        admin.renameText = input;
+        AnvilView view = (AnvilView) admin.view(anvil, true);
+        admin.replaceView(view, InventoryCloseEvent.Reason.OPEN_NEW);
         Class<?> type = Class.forName(BedMenuInputListener.class.getName() + "$RenamePrompt",
                 true, BedMenuInputListener.class.getClassLoader());
         var constructor = type.getDeclaredConstructor(UUID.class, String.class, int.class, String.class, AnvilView.class);
@@ -329,13 +542,21 @@ final class AdminPermissionChecks {
         void run() throws Exception;
     }
 
-    private static final class TestPlayer {
+    private final class TestPlayer {
         private final UUID id = UUID.randomUUID();
         private final List<String> messages = new ArrayList<>();
         private InventoryView view;
         private String permission;
+        private String renameText;
+        private boolean connected = true;
         private Runnable onClose;
         private int teleports;
+        private final Inventory idle = (Inventory) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] {Inventory.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getType" -> InventoryType.CRAFTING;
+                    case "getHolder" -> null;
+                    default -> throw new UnsupportedOperationException(method.toString());
+                });
         private final PlayerInventory inventory = (PlayerInventory) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[] {PlayerInventory.class}, (proxy, method, args) -> {
                     if (method.getName().equals("getSize")) {
@@ -349,21 +570,22 @@ final class AdminPermissionChecks {
                     case "getName" -> "AdminProbe";
                     case "getPlayer" -> proxy;
                     case "isOnline" -> true;
-                    case "hasPermission" -> args[0].equals(permission);
+                    case "isConnected" -> connected;
+                    case "hasPermission", "isPermissionSet" -> args[0].equals(permission);
                     case "getInventory" -> inventory;
                     case "getOpenInventory" -> view;
-                    case "openInventory" -> view = view((Inventory) args[0], null);
+                    case "openInventory" -> replaceView(view((Inventory) args[0], false), InventoryCloseEvent.Reason.OPEN_NEW);
                     case "closeInventory" -> { close(); yield null; }
                     case "teleport" -> { teleports++; yield true; }
                     case "sendMessage" -> { messages.add(ChatColor.stripColor(String.valueOf(args[0]))); yield null; }
                     default -> throw new UnsupportedOperationException(method.toString());
                 });
         TestPlayer() {
-            close();
+            view = view(idle, false);
         }
 
-        InventoryView view(Inventory top, String renameText) {
-            Class<?> type = renameText == null ? InventoryView.class : AnvilView.class;
+        InventoryView view(Inventory top, boolean anvil) {
+            Class<?> type = anvil ? AnvilView.class : InventoryView.class;
             return (InventoryView) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {type},
                     (proxy, method, args) -> switch (method.getName()) {
                         case "getPlayer" -> player;
@@ -377,12 +599,21 @@ final class AdminPermissionChecks {
         }
 
         void close() {
-            view = view(Bukkit.createInventory(null, 9), null);
+            replaceView(view(idle, false), InventoryCloseEvent.Reason.PLAYER);
             if (onClose != null) {
                 Runnable callback = onClose;
                 onClose = null;
                 callback.run();
             }
+        }
+
+        InventoryView replaceView(InventoryView replacement, InventoryCloseEvent.Reason reason) {
+            InventoryView previous = view;
+            view = replacement;
+            var close = new InventoryCloseEvent(previous, reason);
+            adminListener.onMenuClose(close);
+            renameListener.onAnvilClose(close);
+            return view;
         }
 
         AdminBedsMenuHolder holder() {

@@ -103,8 +103,9 @@ public final class AuditLog {
     }
 
     public static void logAdminTeleport(Player admin, OfflinePlayer owner, Player target, String pointUuid,
-            BedData point) {
-        writeAdmin("teleport_point", admin, owner, target, pointUuid, point);
+            BedData point, boolean bypassedWorldPolicy) {
+        writeAdmin(bypassedWorldPolicy ? "teleport_point_world_policy_bypass" : "teleport_point",
+                admin, owner, target, pointUuid, point);
     }
 
     private static void writePlayer(String action, Player actor, OfflinePlayer owner, OfflinePlayer target,
@@ -317,6 +318,7 @@ public final class AuditLog {
                 summary = actorName + " transferred " + ownedPoint + " to " + targetName + ".";
                 break;
             case "teleport_point":
+            case "teleport_point_world_policy_bypass":
                 summary = actorName + " teleported " + targetName + " to " + ownedPoint + ".";
                 break;
             default:
@@ -472,6 +474,7 @@ public final class AuditLog {
             case "share_point" -> "SHARE POINT";
             case "give_point" -> "TRANSFER POINT";
             case "teleport_point" -> "TELEPORT POINT";
+            case "teleport_point_world_policy_bypass" -> "TELEPORT POINT (WORLD POLICY BYPASS)";
             default -> clean(action).replace('_', ' ').toUpperCase(Locale.ROOT);
         };
     }
@@ -556,44 +559,23 @@ public final class AuditLog {
     }
 
     private static String formatBlockLocation(String value) {
-        double[] coords = parseCoordinates(value);
-        if (coords == null) {
+        PointCoordinates coords = PointCoordinates.decode(value);
+        if (coords == null || !coords.fitsBlockAddress()) {
             return null;
         }
 
-        return (int) Math.floor(coords[0]) + " " + (int) Math.floor(coords[1]) + " "
-                + (int) Math.floor(coords[2]);
+        return Location.locToBlock(coords.x()) + " " + Location.locToBlock(coords.y()) + " "
+                + Location.locToBlock(coords.z());
     }
 
     private static String formatSpawnLocation(String value, int coordinateDecimals) {
-        double[] coords = parseCoordinates(value);
+        PointCoordinates coords = PointCoordinates.decode(value);
         if (coords == null) {
             return null;
         }
 
         return String.format(Locale.ROOT, "%." + coordinateDecimals + "f %." + coordinateDecimals
-                + "f %." + coordinateDecimals + "f", coords[0], coords[1], coords[2]);
-    }
-
-    private static double[] parseCoordinates(String value) {
-        if (!hasText(value)) {
-            return null;
-        }
-
-        String[] parts = value.split(":");
-        if (parts.length != 3) {
-            return null;
-        }
-
-        try {
-            return new double[]{
-                    Double.parseDouble(parts[0]),
-                    Double.parseDouble(parts[1]),
-                    Double.parseDouble(parts[2])
-            };
-        } catch (NumberFormatException exception) {
-            return null;
-        }
+                + "f %." + coordinateDecimals + "f", coords.x(), coords.y(), coords.z());
     }
 
     private static boolean hasText(String value) {

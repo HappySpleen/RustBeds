@@ -158,6 +158,16 @@ jobs:
         if: steps.release.outputs.should_release == 'true'
         run: mvn -B -ntp clean package
 
+      - name: Verify runtime requirements and packaged descriptor
+        if: steps.release.outputs.should_release == 'true'
+        shell: bash
+        env:
+          ARTIFACT: ${{ steps.release.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          # Manual runs can check out a tag that predates the verifier.
+          git show "$GITHUB_SHA:.github/scripts/check-release-requirements.py" | python3 - "$ARTIFACT"
+
       - name: Prepare release notes
         if: steps.release.outputs.should_release == 'true'
         shell: bash

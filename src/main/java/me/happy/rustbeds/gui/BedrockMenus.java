@@ -2,18 +2,12 @@ package me.happy.rustbeds.gui;
 
 import me.happy.rustbeds.RustBeds;
 import me.happy.rustbeds.gui.BedrockFormTransport.Button;
-import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.utils.PluginKeys;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
-import org.bukkit.Location;
 import org.bukkit.Material;
-import org.bukkit.World;
-import org.bukkit.block.data.BlockData;
-import org.bukkit.block.data.type.Bed;
-import org.bukkit.block.data.type.RespawnAnchor;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
@@ -32,122 +26,90 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 public final class BedrockMenus {
     // The resource pack recognizes this formatting sequence on read-only rows.
     private static final String DETAILS_ROW_MARKER = "§r§0§r§0§r§0§r";
 
-    private final RustBeds plugin;
-    private Forms forms;
+    private final Forms forms;
 
     public BedrockMenus(RustBeds plugin) {
-        this.plugin = plugin;
+        this.forms = new Forms(plugin);
     }
 
     public boolean isBedrockPlayer(Player player) {
-        Forms available = availableForms();
-        return available != null && available.isBedrockPlayer(player);
+        return forms.findClient(player).client() != null;
     }
 
-    public boolean open(Player player, Inventory inventory, String title, int informationSlot, Object menu,
-            IntFunction<BedData> pointAtSlot, IntConsumer onSelect, Runnable onClose) {
-        return open(player, inventory, title, informationSlot, menu, pointAtSlot, () -> true, onSelect, onClose);
+    public Delivery open(Player player, Inventory inventory, String title, int informationSlot, Object menu,
+            IntFunction<BedMenuEntry> pointAtSlot, BooleanSupplier canRespond, IntConsumer onSelect, Runnable onClose,
+            boolean details, Consumer<Boolean> openPointView) {
+        return forms.open(player, inventory, title, informationSlot, menu, pointAtSlot, canRespond, onSelect, onClose,
+                details, openPointView);
     }
 
-    public boolean open(Player player, Inventory inventory, String title, int informationSlot, Object menu,
-            IntFunction<BedData> pointAtSlot, BooleanSupplier canRespond, IntConsumer onSelect, Runnable onClose) {
-        Forms available = availableForms();
-        return available != null
-                && available.open(player, inventory, title, informationSlot, menu, pointAtSlot,
-                        canRespond, onSelect, onClose);
-    }
-
-    public boolean rename(Player player, String title, String label, String currentName, Object prompt,
+    public Delivery rename(Player player, String title, String label, String currentName, Object prompt,
             Consumer<String> onSubmit, Runnable onClose) {
-        Forms available = availableForms();
-        return available != null && available.rename(player, title, label, currentName, prompt, onSubmit, onClose);
+        return forms.rename(player, title, label, currentName, prompt, onSubmit, onClose);
     }
 
     public void close(UUID playerId, Object menu) {
-        if (forms != null) {
-            forms.close(playerId, menu);
-        }
+        forms.close(playerId, menu);
     }
 
     public boolean forget(UUID playerId) {
-        return forms != null && forms.forget(playerId);
+        return forms.forget(playerId);
     }
 
-    private Forms availableForms() {
-        if (forms == null && (Bukkit.getPluginManager().isPluginEnabled("Geyser-Spigot")
-                || Bukkit.getPluginManager().isPluginEnabled("floodgate"))) {
-            forms = new Forms(plugin);
-        }
-        return forms;
+    public enum Delivery {
+        UNSUPPORTED, SENT, FAILED
     }
 
-    static String pointTexture(BedData point) {
-        return pointAppearance(point).texture();
-    }
-
-    static PointAppearance pointAppearance(BedData point) {
-        Location location = point.getBedLocation();
-        World world = location == null ? null : location.getWorld();
-        BlockData block = null;
-        if (world != null && (point.isRespawnAnchor()
-                || world.isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4))) {
-            block = world.getBlockAt(location).getBlockData();
+    private static String pointTexture(BedMenuEntry point) {
+        if (point == null || point.liveMaterial() == null) {
+            return null;
         }
-
-        if (point.isRespawnAnchor()) {
-            if (block instanceof RespawnAnchor anchor) {
-                int charges = anchor.getCharges();
-                String texture = "textures/blocks/respawn_anchor_side" + Math.clamp(charges, 0, 4);
-                return new PointAppearance(texture, charges, anchor.getMaximumCharges());
-            }
-            return new PointAppearance("textures/blocks/respawn_anchor_side0", 0, 0);
-        }
-
-        Material material = block instanceof Bed bed ? bed.getMaterial() : point.getBedMaterial();
-        return new PointAppearance(bedTexture(material), 0, 0);
+        return point.liveMaterial() == Material.RESPAWN_ANCHOR
+                ? "textures/blocks/respawn_anchor_side" + Math.clamp(point.currentCharges(), 0, 4)
+                : bedTexture(point.liveMaterial());
     }
 
     private static String bedTexture(Material material) {
         if (material == Material.LIGHT_GRAY_BED) {
             return "textures/items/bed_silver";
         }
-        String name = material == null ? "" : material.name();
+        String name = material.name();
         if (!name.endsWith("_BED") || name.startsWith("LEGACY_")) {
-            return "textures/items/bed_white";
+            return null;
         }
         return "textures/items/bed_" + name.substring(0, name.length() - "_BED".length()).toLowerCase(Locale.ROOT);
     }
 
-    record PointAppearance(String texture, int charges, int maxCharges) {
-    }
-
-    // Keep optional API references in classes loaded only when their plugins are enabled.
     private static final class Forms {
         private static final LegacyComponentSerializer LEGACY_TEXT = LegacyComponentSerializer.legacySection();
 
         private final RustBeds plugin;
         private final Map<UUID, OpenForm> openForms = new HashMap<>();
-        private final Set<Class<?>> failedProviders = new HashSet<>();
+        private final Set<String> failedProviders = new HashSet<>();
 
         private Forms(RustBeds plugin) {
             this.plugin = plugin;
         }
 
-        private boolean isBedrockPlayer(Player player) {
-            return BedrockFormTransport.find(player.getUniqueId()) != null;
+        private BedrockFormTransport.Lookup findClient(Player player) {
+            return BedrockFormTransport.find(player.getUniqueId(), this::logFormFailure);
         }
 
-        private boolean open(Player player, Inventory inventory, String title, int informationSlot, Object menu,
-                IntFunction<BedData> pointAtSlot, BooleanSupplier canRespond, IntConsumer onSelect, Runnable onClose) {
-            BedrockFormTransport client = BedrockFormTransport.find(player.getUniqueId());
+        private Delivery open(Player player, Inventory inventory, String title, int informationSlot, Object menu,
+                IntFunction<BedMenuEntry> pointAtSlot, BooleanSupplier canRespond, IntConsumer onSelect, Runnable onClose,
+                boolean details, Consumer<Boolean> openPointView) {
+            var lookup = findClient(player);
+            BedrockFormTransport client = lookup.client();
             if (client == null) {
-                return false;
+                closePrevious(player.getUniqueId());
+                return lookup.unavailableDelivery();
             }
 
             List<Button> buttons = new ArrayList<>();
@@ -159,9 +121,8 @@ public final class BedrockMenus {
             String manageHint = ChatColor.stripColor(plugin.message("manage-menu-click-manage", "Click to manage this bed."));
             String respawnHint = ChatColor.stripColor(plugin.message("respawn-menu-click-respawn",
                     "Left-click to respawn here."));
-            Runnable reopen = () -> open(player, inventory, title, informationSlot, menu, pointAtSlot,
-                    canRespond, onSelect, onClose);
-            // These inventories supply the existing menu text and slot identities without opening a container.
+            boolean hasSavedPoints = false;
+            // The caller built this screen's lore, actions and slot identities from the same entries.
             for (int slot = 0; slot < inventory.getSize(); slot++) {
                 ItemStack item = inventory.getItem(slot);
                 if (item == null || !item.hasItemMeta()) {
@@ -177,12 +138,24 @@ public final class BedrockMenus {
 
                 List<Component> sourceLore = meta.lore();
                 List<String> lore = sourceLore == null ? List.of() : sourceLore.stream().map(LEGACY_TEXT::serialize).toList();
-                BedData point = pointAtSlot.apply(slot);
-                String image = point == null ? null : pointTexture(point);
-                if (slot == informationSlot && point != null) {
-                    PointDetails preview = new PointDetails(name, lore, point);
-                    buttons.add(new Button(name + buttonSubtitle(lore, false), image,
-                            () -> showDetails(player, client, menu, detailsTitle, List.of(preview), canRespond, reopen)));
+                BedMenuEntry point = pointAtSlot.apply(slot);
+                String image = pointTexture(point);
+                boolean preview = slot == informationSlot && point != null;
+                boolean savedPoint = point != null && isSavedPoint(meta);
+                if (preview || savedPoint) {
+                    if (details) {
+                        pointDetails.add(new PointDetails(name, preview ? lore : detailsLore(lore, manageHint, respawnHint),
+                                image));
+                        continue;
+                    }
+                    if (preview) {
+                        buttons.add(new Button(name + buttonSubtitle(lore, false), image,
+                                () -> openPointView.accept(true)));
+                        continue;
+                    }
+                    hasSavedPoints = true;
+                }
+                if (details && slot != informationSlot) {
                     continue;
                 }
                 if (slot == informationSlot || item.getType() == Material.GRAY_DYE) {
@@ -190,91 +163,67 @@ public final class BedrockMenus {
                     continue;
                 }
 
-                boolean savedPoint = isSavedPoint(meta);
                 int selectedSlot = slot;
                 buttons.add(new Button(name + buttonSubtitle(lore, respawnList && savedPoint), image,
                         () -> onSelect.accept(selectedSlot)));
-                if (point != null && savedPoint) {
-                    pointDetails.add(new PointDetails(name, detailsLore(lore, manageHint, respawnHint), point));
-                }
             }
 
-            if (!pointDetails.isEmpty()) {
-                buttons.add(new Button(detailsTitle,
-                        () -> showDetails(player, client, menu, detailsTitle, pointDetails, canRespond, reopen)));
+            if (details) {
+                return showDetails(player, client, menu, detailsTitle, pointDetails, String.join("\n\n", information),
+                        canRespond, () -> openPointView.accept(false));
             }
-
-            showChoices(player, client, menu, title, String.join("\n\n", information), buttons, canRespond, onClose);
-            return true;
+            if (hasSavedPoints) {
+                buttons.add(new Button(detailsTitle, () -> openPointView.accept(true)));
+            }
+            return showChoices(player, client, menu, title, String.join("\n\n", information), buttons, canRespond, onClose);
         }
 
-        private void showDetails(Player player, BedrockFormTransport client, Object menu, String title,
-                List<PointDetails> details, BooleanSupplier canRespond, Runnable onBack) {
+        private Delivery showDetails(Player player, BedrockFormTransport client, Object menu, String title,
+                List<PointDetails> details, String information, BooleanSupplier canRespond, Runnable onBack) {
             boolean useLayoutPack = plugin.getConfig().getBoolean("bedrock-details-layout-pack");
             List<Button> rows = new ArrayList<>();
             List<String> text = new ArrayList<>();
             for (PointDetails point : details) {
-                PointAppearance appearance = pointAppearance(point.data());
-                String description = pointDescription(point, appearance);
-                if (useLayoutPack) {
-                    rows.add(new Button(DETAILS_ROW_MARKER + description, appearance.texture(), onBack));
+                List<String> lore = point.lore().stream().filter(line -> !line.isEmpty()).toList();
+                String description = lore.isEmpty() ? point.name() : point.name() + "\n" + String.join("\n", lore);
+                if (useLayoutPack && point.image() != null) {
+                    rows.add(new Button(DETAILS_ROW_MARKER + description, point.image(), onBack));
                 } else {
                     text.add(description);
                 }
             }
-            showChoices(player, client, menu, title, String.join("\n\n", text), rows, canRespond, onBack);
+            String content = details.isEmpty() ? information : String.join("\n\n", text);
+            return showChoices(player, client, menu, title, content, rows, canRespond, onBack);
         }
 
-        private String pointDescription(PointDetails point, PointAppearance appearance) {
-            List<String> lore = new ArrayList<>(point.lore());
-            if (point.data().isRespawnAnchor()) {
-                String charges = RespawnPointMenuLore.anchorChargesLine(plugin, appearance.charges(),
-                        appearance.maxCharges());
-                // Anchor charges are the last line of saved-point metadata, before the status separator.
-                int separator = lore.indexOf("");
-                if (separator > 0) {
-                    lore.set(separator - 1, charges);
-                } else {
-                    lore.add(charges);
-                }
-                if (appearance.charges() > 0) {
-                    String depleted = ChatColor.stripColor(plugin.message("respawn-anchor-depleted",
-                            "This respawn anchor has no charges."));
-                    lore.removeIf(line -> ChatColor.stripColor(line).equals(depleted));
-                }
-            }
-            lore.removeIf(String::isEmpty);
-            return lore.isEmpty() ? point.name() : point.name() + "\n" + String.join("\n", lore);
-        }
-
-        private void showChoices(Player player, BedrockFormTransport client, Object menu,
+        private Delivery showChoices(Player player, BedrockFormTransport client, Object menu,
                 String title, String content, List<Button> buttons, BooleanSupplier canRespond, Runnable onClose) {
             OpenForm pending = new OpenForm(menu, client, canRespond);
-            show(player.getUniqueId(), pending, () -> client.sendChoices(title, content, buttons, button -> {
+            return show(player.getUniqueId(), pending, () -> client.sendChoices(title, content, buttons, button -> {
                 Runnable action = button >= 0 && button < buttons.size() ? buttons.get(button).action() : onClose;
                 complete(player, pending, action);
-            }, () -> complete(player, pending, onClose)), onClose);
+            }, () -> complete(player, pending, onClose)));
         }
 
-        private boolean rename(Player player, String title, String label, String currentName, Object prompt,
+        private Delivery rename(Player player, String title, String label, String currentName, Object prompt,
                 Consumer<String> onSubmit, Runnable onClose) {
-            BedrockFormTransport client = BedrockFormTransport.find(player.getUniqueId());
+            var lookup = findClient(player);
+            BedrockFormTransport client = lookup.client();
             if (client == null) {
-                return false;
+                closePrevious(player.getUniqueId());
+                return lookup.unavailableDelivery();
             }
 
             OpenForm pending = new OpenForm(prompt, client, () -> true);
-            show(player.getUniqueId(), pending, () -> client.sendRename(title, label, currentName,
+            return show(player.getUniqueId(), pending, () -> client.sendRename(title, label, currentName,
                     name -> complete(player, pending, () -> onSubmit.accept(name)),
-                    () -> complete(player, pending, onClose)), onClose);
-            return true;
+                    () -> complete(player, pending, onClose)));
         }
 
         private void close(UUID playerId, Object menu) {
             OpenForm pending = openForms.get(playerId);
             if (pending != null && pending.menu() == menu) {
-                openForms.remove(playerId);
-                closeForm(pending.client());
+                closePrevious(playerId);
             }
         }
 
@@ -282,36 +231,27 @@ public final class BedrockMenus {
             return openForms.remove(playerId) != null;
         }
 
-        private void show(UUID playerId, OpenForm pending, SendForm send, Runnable onClose) {
-            OpenForm previous = openForms.put(playerId, pending);
+        private void closePrevious(UUID playerId) {
+            OpenForm previous = openForms.remove(playerId);
             if (previous != null) {
-                closeForm(previous.client());
-            }
-            try {
-                if (send.run()) {
-                    return;
-                }
-            } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
-                logFormFailure(pending.client(), e);
-            }
-            openForms.remove(playerId);
-            if (pending.canRespond().getAsBoolean()) {
-                onClose.run();
+                previous.client().closeForm();
             }
         }
 
-        private void closeForm(BedrockFormTransport client) {
-            try {
-                client.close().run();
-            } catch (LinkageError | RuntimeException e) {
-                logFormFailure(client, e);
+        private Delivery show(UUID playerId, OpenForm pending, Supplier<Delivery> send) {
+            closePrevious(playerId);
+            openForms.put(playerId, pending);
+            Delivery delivery = send.get();
+            // Provider callbacks run on the server thread later, even if the provider called them during send.
+            if (delivery == Delivery.FAILED && openForms.get(playerId) == pending) {
+                closePrevious(playerId);
             }
+            return delivery;
         }
 
-        private void logFormFailure(BedrockFormTransport client, Throwable failure) {
-            if (failedProviders.add(client.apiType())) {
-                plugin.getLogger().log(Level.WARNING, "Could not use Bedrock forms through "
-                        + client.apiType().getName(), failure);
+        private void logFormFailure(String provider, Throwable failure) {
+            if (failedProviders.add(provider)) {
+                plugin.getLogger().log(Level.WARNING, "Could not use Bedrock forms through " + provider, failure);
             }
         }
 
@@ -358,15 +298,10 @@ public final class BedrockMenus {
                     || data.has(PluginKeys.adminBed(), PersistentDataType.STRING);
         }
 
-        @FunctionalInterface
-        private interface SendForm {
-            boolean run() throws ReflectiveOperationException;
-        }
-
         private record OpenForm(Object menu, BedrockFormTransport client, BooleanSupplier canRespond) {
         }
 
-        private record PointDetails(String name, List<String> lore, BedData data) {
+        private record PointDetails(String name, List<String> lore, String image) {
         }
     }
 }

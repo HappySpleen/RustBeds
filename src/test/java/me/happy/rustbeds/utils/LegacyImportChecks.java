@@ -43,8 +43,39 @@ public final class LegacyImportChecks {
                 + plugin.getDataFolder().toPath().resolve("respawn-points.db"))) {
             var checks = new LegacyImportChecks(plugin, observer);
             checks.playerData(world.getPersistentDataContainer());
+            LegacyBedSerializationChecks.run();
+            checks.historicalPlayerData(world.getPersistentDataContainer().getAdapterContext().newPersistentDataContainer());
             checks.ownershipYaml();
             checks.anchorYaml();
+        }
+    }
+
+    private void historicalPlayerData(PersistentDataContainer data) throws Exception {
+        UUID playerId = UUID.randomUUID();
+        OfflinePlayer player = offlinePlayer(playerId, data);
+        var key = PluginKeys.beds();
+        data.set(key, PersistentDataType.STRING, "wrong PDC type");
+        require(beds.importLegacyBeds(player) == LegacyImportResult.MALFORMED_SOURCE && !playerMarker(playerId),
+                "present key with the wrong PDC type is malformed");
+
+        byte[] rejected = PluginSerializationUtils.serialize(UUID.randomUUID());
+        data.set(key, PersistentDataType.BYTE_ARRAY, rejected);
+        require(beds.importLegacyBeds(player) == LegacyImportResult.MALFORMED_SOURCE && !playerMarker(playerId)
+                        && Arrays.equals(rejected, data.get(key, PersistentDataType.BYTE_ARRAY)),
+                "rejected legacy bytes remain available for repair and do not complete the import");
+
+        for (var save : LegacyBedSerializationChecks.historicalSaves()) {
+            byte[] payload = save.payload();
+            data.set(key, PersistentDataType.BYTE_ARRAY, payload);
+            require(beds.importLegacyBeds(player) == LegacyImportResult.IMPORTED && playerMarker(playerId),
+                    "historical PDC payload imports into SQLite after correction");
+            BedData point = beds.readOwnedPoint(playerId, LegacyBedSerializationChecks.POINT_ID);
+            require(point != null && save.name().equals(point.getBedName()) && point.getBedMaterial() == save.material()
+                            && point.isPrimary() && "legacy.world".equals(point.getBedWorld())
+                            && Arrays.equals(payload, data.get(key, PersistentDataType.BYTE_ARRAY)),
+                    "historical SQLite point and original PDC bytes are intact");
+            playerId = UUID.randomUUID();
+            player = offlinePlayer(playerId, data);
         }
     }
 

@@ -12,17 +12,28 @@ public final class AdminBedsMenuHolder implements InventoryHolder {
     private final int contextPage;
     private final UUID ownerId;
     private final String bedUuid;
+    private final boolean transferOwnership;
     private Inventory inventory;
     private boolean valid = true;
 
     public AdminBedsMenuHolder(UUID viewerId, ViewType viewType, int page, int contextPage, UUID ownerId,
             String bedUuid) {
+        this(viewerId, viewType, page, contextPage, ownerId, bedUuid, false);
+    }
+
+    public AdminBedsMenuHolder(UUID viewerId, ViewType viewType, int page, int contextPage, UUID ownerId,
+            String bedUuid, boolean transferOwnership) {
         this.viewerId = viewerId;
         this.viewType = viewType;
         this.page = page;
         this.contextPage = contextPage;
         this.ownerId = ownerId;
         this.bedUuid = bedUuid;
+        this.transferOwnership = transferOwnership;
+    }
+
+    public boolean transfersOwnership() {
+        return transferOwnership;
     }
 
     public UUID getViewerId() {

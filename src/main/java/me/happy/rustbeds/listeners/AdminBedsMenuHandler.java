@@ -4,12 +4,15 @@ import me.happy.rustbeds.RustBeds;
 import me.happy.rustbeds.gui.AdminBedsMenuHolder;
 import me.happy.rustbeds.gui.BedMenuEntry;
 import me.happy.rustbeds.gui.BedStatus;
+import me.happy.rustbeds.gui.BedrockMenus.Delivery;
 import me.happy.rustbeds.gui.RespawnPointMenuLore;
 import me.happy.rustbeds.gui.MenuItems;
+import me.happy.rustbeds.listeners.JavaMenuClicks.Selection;
 import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.PlayerBedsData;
 import me.happy.rustbeds.utils.AuditLog;
 import me.happy.rustbeds.utils.BedsUtils.Presence;
+import me.happy.rustbeds.utils.BedsUtils.PointInspection;
 import me.happy.rustbeds.utils.PlayerBedStore.OwnershipChange;
 import me.happy.rustbeds.utils.PlayerBedStore.OwnershipStatus;
 import me.happy.rustbeds.utils.PlayerUtils;
@@ -20,12 +23,15 @@ import org.bukkit.ChatColor;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
+import org.bukkit.block.data.type.RespawnAnchor;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.inventory.meta.SkullMeta;
@@ -40,16 +46,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.IntFunction;
 
 import static me.happy.rustbeds.gui.MenuItems.createActionItem;
 import static me.happy.rustbeds.gui.MenuItems.createControlItem;
 import static me.happy.rustbeds.gui.MenuItems.fillBottomRow;
 import static me.happy.rustbeds.gui.MenuItems.fillInventory;
-import static me.happy.rustbeds.utils.BedsUtils.getRespawnAnchorCharges;
-import static me.happy.rustbeds.utils.BedsUtils.verifyRespawnPoint;
+import static me.happy.rustbeds.utils.BedsUtils.inspectLoadedRespawnPoint;
+import static me.happy.rustbeds.utils.BedsUtils.inspectRespawnPoint;
 import static me.happy.rustbeds.utils.BedsUtils.removePlayerBed;
+import static me.happy.rustbeds.utils.PlayerUtils.isKnownPlayer;
 import static me.happy.rustbeds.utils.PlayerUtils.loadPlayerBedsData;
+import static me.happy.rustbeds.utils.PlayerUtils.sendLegacyImportFailure;
 import static me.happy.rustbeds.utils.PlayerUtils.sendStorageFailure;
 
 public class AdminBedsMenuHandler implements Listener {
@@ -72,6 +81,7 @@ public class AdminBedsMenuHandler implements Listener {
     private static final int ACTION_BACK_SLOT = 18;
 
     private static RustBeds plugin;
+    private final JavaMenuClicks javaClicks = new JavaMenuClicks();
 
     public AdminBedsMenuHandler(RustBeds plugin) {
         AdminBedsMenuHandler.plugin = plugin;
@@ -103,6 +113,10 @@ public class AdminBedsMenuHandler implements Listener {
     }
 
     public static void openOwnerBedsMenu(Player admin, UUID ownerId, int requestedPage) {
+        openOwnerBedsMenu(admin, ownerId, requestedPage, false);
+    }
+
+    private static void openOwnerBedsMenu(Player admin, UUID ownerId, int requestedPage, boolean details) {
         if (!canOpenAdminMenu(admin)) {
             return;
         }
@@ -112,7 +126,7 @@ public class AdminBedsMenuHandler implements Listener {
             return;
         }
 
-        List<BedMenuEntry> entries = getOwnerBedEntries(owner);
+        List<BedMenuEntry> entries = getOwnerBedEntries(owner, !plugin.getBedrockMenus().isBedrockPlayer(admin));
         if (entries.isEmpty()) {
             admin.sendMessage(ChatColor.YELLOW + plugin.message("admin-beds-owner-no-beds",
                     "That player has no saved beds."));
@@ -133,10 +147,15 @@ public class AdminBedsMenuHandler implements Listener {
         int startIndex = page * PAGE_SIZE;
         int pointCount = Math.min(PAGE_SIZE, entries.size() - startIndex);
         presentMenu(admin, holder, title, INFO_SLOT,
-                slot -> slot < pointCount ? entries.get(startIndex + slot).bedData() : null);
+                slot -> slot < pointCount ? entries.get(startIndex + slot) : null,
+                details, showDetails -> openOwnerBedsMenu(admin, ownerId, page, showDetails));
     }
 
     public static void openActionMenu(Player admin, UUID ownerId, int returnPage, String bedUuid) {
+        openActionMenu(admin, ownerId, returnPage, bedUuid, false);
+    }
+
+    private static void openActionMenu(Player admin, UUID ownerId, int returnPage, String bedUuid, boolean details) {
         if (!canOpenAdminMenu(admin)) {
             return;
         }
@@ -146,7 +165,7 @@ public class AdminBedsMenuHandler implements Listener {
             return;
         }
 
-        BedMenuEntry entry = getOwnerBedEntry(owner, bedUuid);
+        BedMenuEntry entry = getOwnerBedEntry(admin, owner, bedUuid);
         if (entry == null) {
             admin.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
                     "That player no longer has that bed saved."));
@@ -162,7 +181,8 @@ public class AdminBedsMenuHandler implements Listener {
 
         renderActionMenu(inventory, owner, entry);
         presentMenu(admin, holder, title, ACTION_PREVIEW_SLOT,
-                slot -> slot == ACTION_PREVIEW_SLOT ? entry.bedData() : null);
+                slot -> slot == ACTION_PREVIEW_SLOT ? entry : null,
+                details, showDetails -> openActionMenu(admin, ownerId, returnPage, bedUuid, showDetails));
     }
 
     private static void openTeleportTargetMenu(Player admin, UUID ownerId, String bedUuid, int returnPage,
@@ -173,11 +193,17 @@ public class AdminBedsMenuHandler implements Listener {
             return;
         }
 
-        BedMenuEntry entry = getOwnerBedEntry(owner, bedUuid);
+        BedMenuEntry entry = getOwnerBedEntry(admin, owner, bedUuid);
         if (entry == null) {
             admin.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
                     "That player no longer has that bed saved."));
             openOwnerBedsMenu(admin, ownerId, returnPage);
+            return;
+        }
+
+        if (!entry.status().isPointVerified()) {
+            admin.sendMessage(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
+            openActionMenu(admin, ownerId, returnPage, bedUuid);
             return;
         }
 
@@ -203,11 +229,17 @@ public class AdminBedsMenuHandler implements Listener {
             return;
         }
 
-        BedMenuEntry entry = getOwnerBedEntry(owner, bedUuid);
+        BedMenuEntry entry = getOwnerBedEntry(admin, owner, bedUuid);
         if (entry == null) {
             admin.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
                     "That player no longer has that bed saved."));
             openOwnerBedsMenu(admin, ownerId, returnPage);
+            return;
+        }
+
+        if (!entry.status().isPointVerified()) {
+            admin.sendMessage(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
+            openActionMenu(admin, ownerId, returnPage, bedUuid);
             return;
         }
 
@@ -222,60 +254,118 @@ public class AdminBedsMenuHandler implements Listener {
         int page = Math.max(0, Math.min(requestedPage, totalPages - 1));
 
         AdminBedsMenuHolder holder = new AdminBedsMenuHolder(admin.getUniqueId(),
-                AdminBedsMenuHolder.ViewType.GRANT_TARGET_LIST, page, returnPage, ownerId, bedUuid);
+                AdminBedsMenuHolder.ViewType.GRANT_TARGET_LIST, page, returnPage, ownerId, bedUuid,
+                plugin.getConfig().getBoolean("exclusive-bed"));
         String title = plugin.message("admin-beds-give-title", "Give respawn point");
         Inventory inventory = MenuItems.createInventory(holder, LIST_SIZE, title);
         holder.setInventory(inventory);
 
-        renderGrantTargetMenu(inventory, owner, entry, targets, page, totalPages);
+        renderGrantTargetMenu(inventory, owner, entry, targets, page, totalPages, holder.transfersOwnership());
         presentMenu(admin, holder, title, INFO_SLOT);
     }
 
     private static void presentMenu(Player admin, AdminBedsMenuHolder holder, String title, int informationSlot) {
-        presentMenu(admin, holder, title, informationSlot, slot -> null);
+        presentMenu(admin, holder, title, informationSlot, slot -> null, false, null);
     }
 
     private static void presentMenu(Player admin, AdminBedsMenuHolder holder, String title, int informationSlot,
-            IntFunction<BedData> pointAtSlot) {
+            IntFunction<BedMenuEntry> pointAtSlot, boolean details, Consumer<Boolean> openPointView) {
         Inventory inventory = holder.getInventory();
-        boolean openedForm = plugin.getBedrockMenus().open(admin, inventory, title, informationSlot, holder,
+        Delivery delivery = plugin.getBedrockMenus().open(admin, inventory, title, informationSlot, holder,
                 pointAtSlot, () -> canUseAdminView(admin, holder),
-                slot -> selectMenuSlot(admin, holder, slot, inventory.getItem(slot)), () -> {});
-        if (!openedForm) {
-            admin.openInventory(inventory);
+                slot -> {
+                    Selection selection = readSelection(holder, slot, inventory.getItem(slot));
+                    if (selection != null) {
+                        selectMenuSlot(admin, holder, selection);
+                    }
+                }, () -> {}, details, openPointView);
+        switch (delivery) {
+            case SENT -> { }
+            case UNSUPPORTED -> admin.openInventory(inventory);
+            case FAILED -> {
+                holder.invalidate();
+                admin.sendMessage(ChatColor.RED + plugin.message("bedrock-admin-menu-failed",
+                        "Could not open the Bedrock admin menu. Use /beds admin to try again."));
+            }
         }
     }
 
     @EventHandler
     public void onMenuClick(InventoryClickEvent event) {
-        if (!(event.getView().getTopInventory().getHolder() instanceof AdminBedsMenuHolder holder)) {
+        InventoryView view = event.getView();
+        if (!(view.getTopInventory().getHolder(false) instanceof AdminBedsMenuHolder holder)) {
             return;
         }
 
         event.setCancelled(true);
-        if (event.getClickedInventory() == null || !event.getClickedInventory().equals(event.getView().getTopInventory())) {
+        if (event.getRawSlot() < 0 || event.getRawSlot() >= view.getTopInventory().getSize()
+                || !(event.getWhoClicked() instanceof Player admin)
+                || admin.getOpenInventory() != view || !canUseAdminView(admin, holder)) {
             return;
         }
 
-        if (event.getWhoClicked() instanceof Player admin) {
-            selectMenuSlot(admin, holder, event.getSlot(), event.getCurrentItem());
+        Selection selection = readSelection(holder, event.getRawSlot(), event.getCurrentItem());
+        if (selection != null) {
+            javaClicks.queue(plugin, admin, view, () -> {
+                if (view.getTopInventory().getHolder(false) == holder) {
+                    selectMenuSlot(admin, holder, selection);
+                }
+            });
         }
     }
 
-    private static void selectMenuSlot(Player admin, AdminBedsMenuHolder holder, int slot, ItemStack item) {
+    @EventHandler
+    public void onMenuClose(InventoryCloseEvent event) {
+        javaClicks.discard(event.getView());
+    }
+
+    private static Selection readSelection(AdminBedsMenuHolder holder, int slot, ItemStack item) {
+        var viewType = holder.getViewType();
+        if (viewType == AdminBedsMenuHolder.ViewType.ACTIONS) {
+            return switch (slot) {
+                case ACTION_TELEPORT_SELF_SLOT, ACTION_TELEPORT_OTHER_SLOT, ACTION_GRANT_SLOT ->
+                        item == null || item.getType() == Material.GRAY_DYE ? null : new Selection(slot, holder.getBedUuid());
+                case ACTION_RENAME_SLOT, ACTION_REMOVE_SLOT, ACTION_BACK_SLOT -> new Selection(slot, holder.getBedUuid());
+                default -> null;
+            };
+        }
+
+        if (slot == PREVIOUS_PAGE_SLOT || slot == NEXT_PAGE_SLOT || slot == PRIMARY_ACTION_SLOT || slot == CLOSE_SLOT) {
+            return new Selection(slot, null);
+        }
+        if (item == null || !item.hasItemMeta()) {
+            return null;
+        }
+
+        var key = switch (viewType) {
+            case OWNER_LIST -> PluginKeys.adminOwner();
+            case BED_LIST -> PluginKeys.adminBed();
+            case TELEPORT_TARGET_LIST, GRANT_TARGET_LIST -> PluginKeys.adminTarget();
+            case ACTIONS -> throw new IllegalStateException("Admin action selections use the holder's point ID");
+        };
+        String rowId = item.getItemMeta().getPersistentDataContainer().get(key, PersistentDataType.STRING);
+        return rowId == null ? null : new Selection(slot, rowId);
+    }
+
+    private static void selectMenuSlot(Player admin, AdminBedsMenuHolder holder, Selection selection) {
         if (!canUseAdminView(admin, holder)) {
             return;
         }
+        int slot = selection.slot();
+        String rowId = selection.rowId();
         switch (holder.getViewType()) {
-            case OWNER_LIST -> handleOwnerListClick(admin, slot, item, holder);
-            case BED_LIST -> handleBedListClick(admin, slot, item, holder);
-            case ACTIONS -> handleActionMenuClick(admin, slot, holder);
-            case TELEPORT_TARGET_LIST -> handleTeleportTargetMenuClick(admin, slot, item, holder);
-            case GRANT_TARGET_LIST -> handleGrantTargetMenuClick(admin, slot, item, holder);
+            case OWNER_LIST -> handleOwnerListClick(admin, slot, rowId, holder);
+            case BED_LIST -> handleBedListClick(admin, slot, rowId, holder);
+            case ACTIONS -> handleActionMenuClick(admin, slot, rowId, holder);
+            case TELEPORT_TARGET_LIST -> handleTeleportTargetMenuClick(admin, slot, rowId, holder);
+            case GRANT_TARGET_LIST -> handleGrantTargetMenuClick(admin, slot, rowId, holder);
         }
     }
 
     private static boolean canOpenAdminMenu(Player admin) {
+        if (!RespawnMenuHandler.canOpenManagement(admin)) {
+            return false;
+        }
         if (plugin.hasAdminPermission(admin)) {
             return true;
         }
@@ -288,7 +378,8 @@ public class AdminBedsMenuHandler implements Listener {
     }
 
     private static boolean canUseAdminView(Player admin, AdminBedsMenuHolder holder) {
-        if (!holder.isValid() || !holder.getViewerId().equals(admin.getUniqueId())) {
+        if (!holder.isValid() || !holder.getViewerId().equals(admin.getUniqueId())
+                || !RespawnMenuHandler.canOpenManagement(admin)) {
             return false;
         }
         if (plugin.hasAdminPermission(admin)) {
@@ -302,11 +393,14 @@ public class AdminBedsMenuHandler implements Listener {
     private static void invalidateAdminView(Player admin, AdminBedsMenuHolder holder) {
         holder.invalidate();
         plugin.getBedrockMenus().close(admin.getUniqueId(), holder);
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            if (admin.isOnline() && admin.getOpenInventory().getTopInventory().getHolder() == holder) {
-                admin.closeInventory();
-            }
-        });
+        InventoryView view = admin.getOpenInventory();
+        if (view.getTopInventory().getHolder(false) == holder) {
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (admin.isOnline() && admin.isConnected() && admin.getOpenInventory() == view) {
+                    admin.closeInventory();
+                }
+            });
+        }
     }
 
     static void sendPermissionDenied(Player admin) {
@@ -314,13 +408,13 @@ public class AdminBedsMenuHandler implements Listener {
                 "You do not have permission to use this command."));
     }
 
-    private static void handleOwnerListClick(Player admin, int slot, ItemStack clickedItem, AdminBedsMenuHolder holder) {
+    private static void handleOwnerListClick(Player admin, int slot, String rowId, AdminBedsMenuHolder holder) {
         switch (slot) {
             case PREVIOUS_PAGE_SLOT -> openOwnerMenu(admin, holder.getPage() - 1);
             case PRIMARY_ACTION_SLOT, CLOSE_SLOT -> admin.closeInventory();
             case NEXT_PAGE_SLOT -> openOwnerMenu(admin, holder.getPage() + 1);
             default -> {
-                UUID ownerId = getUuidData(clickedItem, "admin-owner");
+                UUID ownerId = parseUuid(rowId);
                 if (ownerId == null) {
                     return;
                 }
@@ -330,7 +424,7 @@ public class AdminBedsMenuHandler implements Listener {
         }
     }
 
-    private static void handleBedListClick(Player admin, int slot, ItemStack clickedItem, AdminBedsMenuHolder holder) {
+    private static void handleBedListClick(Player admin, int slot, String rowId, AdminBedsMenuHolder holder) {
         UUID ownerId = holder.getOwnerId();
         if (ownerId == null) {
             openOwnerMenu(admin, 0);
@@ -343,19 +437,13 @@ public class AdminBedsMenuHandler implements Listener {
             case CLOSE_SLOT -> admin.closeInventory();
             case NEXT_PAGE_SLOT -> openOwnerBedsMenu(admin, ownerId, holder.getPage() + 1);
             default -> {
-                String bedUuid = getStringData(clickedItem, "admin-bed");
-                if (bedUuid == null) {
-                    return;
-                }
-
-                openActionMenu(admin, ownerId, holder.getPage(), bedUuid);
+                openActionMenu(admin, ownerId, holder.getPage(), rowId);
             }
         }
     }
 
-    private static void handleActionMenuClick(Player admin, int slot, AdminBedsMenuHolder holder) {
+    private static void handleActionMenuClick(Player admin, int slot, String bedUuid, AdminBedsMenuHolder holder) {
         UUID ownerId = holder.getOwnerId();
-        String bedUuid = holder.getBedUuid();
         if (ownerId == null || bedUuid == null) {
             openOwnerMenu(admin, 0);
             return;
@@ -366,8 +454,14 @@ public class AdminBedsMenuHandler implements Listener {
             openOwnerMenu(admin, 0);
             return;
         }
+        if (slot == ACTION_TELEPORT_SELF_SLOT) {
+            if (!teleportPlayerToBed(admin, admin, owner, bedUuid, admin::closeInventory)) {
+                openActionMenu(admin, ownerId, holder.getPage(), bedUuid);
+            }
+            return;
+        }
 
-        BedMenuEntry entry = getOwnerBedEntry(owner, bedUuid);
+        BedMenuEntry entry = getOwnerBedEntry(admin, owner, bedUuid);
         if (entry == null) {
             admin.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
                     "That player no longer has that bed saved."));
@@ -385,17 +479,10 @@ public class AdminBedsMenuHandler implements Listener {
                 BedMenuInputListener.beginRenamePrompt(admin, ownerId, bedUuid, holder.getPage(),
                         entry.displayName());
             }
-            case ACTION_TELEPORT_SELF_SLOT -> {
-                if (!entry.status().isPointVerified()) {
-                    return;
-                }
-
-                if (teleportPlayerToBed(admin, admin, owner, entry)) {
-                    admin.closeInventory();
-                }
-            }
             case ACTION_TELEPORT_OTHER_SLOT -> {
                 if (!entry.status().isPointVerified()) {
+                    admin.sendMessage(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
+                    openActionMenu(admin, ownerId, holder.getPage(), bedUuid);
                     return;
                 }
 
@@ -403,6 +490,8 @@ public class AdminBedsMenuHandler implements Listener {
             }
             case ACTION_GRANT_SLOT -> {
                 if (!entry.status().isPointVerified()) {
+                    admin.sendMessage(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
+                    openActionMenu(admin, ownerId, holder.getPage(), bedUuid);
                     return;
                 }
 
@@ -427,7 +516,7 @@ public class AdminBedsMenuHandler implements Listener {
         }
     }
 
-    private static void handleTeleportTargetMenuClick(Player admin, int slot, ItemStack clickedItem,
+    private static void handleTeleportTargetMenuClick(Player admin, int slot, String rowId,
             AdminBedsMenuHolder holder) {
         UUID ownerId = holder.getOwnerId();
         String bedUuid = holder.getBedUuid();
@@ -444,7 +533,7 @@ public class AdminBedsMenuHandler implements Listener {
             case NEXT_PAGE_SLOT -> openTeleportTargetMenu(admin, ownerId, bedUuid, holder.getContextPage(),
                     holder.getPage() + 1);
             default -> {
-                UUID targetId = getUuidData(clickedItem, "admin-target");
+                UUID targetId = parseUuid(rowId);
                 if (targetId == null) {
                     return;
                 }
@@ -455,33 +544,32 @@ public class AdminBedsMenuHandler implements Listener {
                     openOwnerMenu(admin, 0);
                     return;
                 }
-                if (target == null) {
+                if (target == null || targetId.equals(admin.getUniqueId())) {
                     admin.sendMessage(ChatColor.RED + plugin.message("player-not-found", "Player not found!"));
                     openTeleportTargetMenu(admin, ownerId, bedUuid, holder.getContextPage(), holder.getPage());
                     return;
                 }
 
-                BedMenuEntry entry = getOwnerBedEntry(owner, bedUuid);
-                if (entry == null) {
-                    admin.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
-                            "That player no longer has that bed saved."));
-                    openOwnerBedsMenu(admin, ownerId, holder.getContextPage());
-                    return;
-                }
-
-                if (teleportPlayerToBed(admin, target, owner, entry)) {
-                    openActionMenu(admin, ownerId, holder.getContextPage(), bedUuid);
+                Runnable reopenActions = () -> openActionMenu(admin, ownerId, holder.getContextPage(), bedUuid);
+                if (!teleportPlayerToBed(admin, target, owner, bedUuid, reopenActions)) {
+                    reopenActions.run();
                 }
             }
         }
     }
 
-    private static void handleGrantTargetMenuClick(Player admin, int slot, ItemStack clickedItem,
+    private static void handleGrantTargetMenuClick(Player admin, int slot, String rowId,
             AdminBedsMenuHolder holder) {
         UUID ownerId = holder.getOwnerId();
         String bedUuid = holder.getBedUuid();
         if (ownerId == null || bedUuid == null) {
             openOwnerMenu(admin, 0);
+            return;
+        }
+        if (slot != PRIMARY_ACTION_SLOT && slot != CLOSE_SLOT
+                && holder.transfersOwnership() != plugin.getConfig().getBoolean("exclusive-bed")) {
+            sendGrantModeChanged(admin);
+            openActionMenu(admin, ownerId, holder.getContextPage(), bedUuid);
             return;
         }
 
@@ -493,7 +581,7 @@ public class AdminBedsMenuHandler implements Listener {
             case NEXT_PAGE_SLOT -> openGrantTargetMenu(admin, ownerId, bedUuid, holder.getContextPage(),
                     holder.getPage() + 1);
             default -> {
-                UUID targetId = getUuidData(clickedItem, "admin-target");
+                UUID targetId = parseUuid(rowId);
                 if (targetId == null) {
                     return;
                 }
@@ -505,14 +593,11 @@ public class AdminBedsMenuHandler implements Listener {
                     return;
                 }
 
-                if (grantRespawnPointToPlayer(admin, target, owner, bedUuid)) {
-                    if (plugin.getConfig().getBoolean("exclusive-bed")) {
-                        openOwnerBedsMenu(admin, ownerId, holder.getContextPage());
-                    } else {
-                        openActionMenu(admin, ownerId, holder.getContextPage(), bedUuid);
-                    }
+                if (grantRespawnPointToPlayer(admin, target, owner, bedUuid, holder.transfersOwnership())
+                        && holder.transfersOwnership()) {
+                    openOwnerBedsMenu(admin, ownerId, holder.getContextPage());
                 } else {
-                    openGrantTargetMenu(admin, ownerId, bedUuid, holder.getContextPage(), holder.getPage());
+                    openActionMenu(admin, ownerId, holder.getContextPage(), bedUuid);
                 }
             }
         }
@@ -671,7 +756,7 @@ public class AdminBedsMenuHandler implements Listener {
     }
 
     private static void renderGrantTargetMenu(Inventory inventory, OfflinePlayer owner, BedMenuEntry entry,
-            List<OfflinePlayer> targets, int page, int totalPages) {
+            List<OfflinePlayer> targets, int page, int totalPages, boolean transferOwnership) {
         inventory.clear();
         fillBottomRow(inventory);
 
@@ -689,6 +774,9 @@ public class AdminBedsMenuHandler implements Listener {
         List<String> lore = new ArrayList<>();
         lore.add(ChatColor.GRAY + plugin.message("admin-beds-give-prompt",
                 "Choose a player to receive this respawn point."));
+        lore.add(ChatColor.GRAY + (transferOwnership
+                ? plugin.message("admin-beds-grant-transfer", "The recipient takes over ownership.")
+                : plugin.message("admin-beds-grant-copy", "The current owner keeps their saved point.")));
         lore.add(formatOwnerBedLabel(owner, entry));
         if (targets.isEmpty()) {
             lore.add(ChatColor.RED + plugin.message("admin-beds-give-empty",
@@ -790,54 +878,99 @@ public class AdminBedsMenuHandler implements Listener {
         return item;
     }
 
-    private static boolean teleportPlayerToBed(Player admin, Player target, OfflinePlayer owner, BedMenuEntry entry) {
-        if (!entry.status().isPointVerified()) {
-            admin.sendMessage(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
+    private static boolean teleportPlayerToBed(Player admin, Player target, OfflinePlayer owner, String bedUuid,
+            Runnable onSuccess) {
+        if (!plugin.hasAdminPermission(admin)) {
+            sendPermissionDenied(admin);
             return false;
         }
+        BedData point;
+        try {
+            point = plugin.getPlayerBedStore().readOwnedPoint(owner.getUniqueId(), bedUuid);
+        } catch (SQLException exception) {
+            sendStorageFailure(admin, exception);
+            return false;
+        }
+        if (point == null) {
+            return sendGrantSourceMissing(admin);
+        }
+        BedStatus status = resolveStatus(inspectRespawnPoint(point, bedUuid));
+        if (!status.isPointVerified()) {
+            admin.sendMessage(ChatColor.RED + status.pointUnavailableMessage(plugin));
+            return false;
+        }
+        Location teleportLocation = getSpawnLocation(point);
+        if (teleportLocation == null || !teleportLocation.isWorldLoaded()) {
+            admin.sendMessage(ChatColor.RED + BedStatus.UNVERIFIABLE.pointUnavailableMessage(plugin));
+            return false;
+        }
+
         String ownerName = PlayerUtils.getOfflinePlayerName(owner);
-        Location teleportLocation = getSpawnLocation(entry.bedData());
-        if (teleportLocation == null || teleportLocation.getWorld() == null) {
-            admin.sendMessage(ChatColor.RED + plugin.message("respawn-menu-bed-missing",
-                    "This bed no longer exists."));
+        if (!target.isOnline() || !target.isConnected()) {
+            admin.sendMessage(ChatColor.RED + plugin.message("player-not-found", "Player not found!"));
             return false;
         }
 
-        if (!TeleportUtils.teleport(target, teleportLocation)) {
-            admin.sendMessage(ChatColor.RED + plugin.message("admin-beds-teleport-failed",
-                    "Could not teleport the player to that bed."));
-            return false;
-        }
+        boolean bypassedWorldPolicy = !plugin.isWorldEnabled(teleportLocation.getWorld().getName());
+        Inventory originalMenu = admin.getOpenInventory().getTopInventory();
+        TeleportUtils.teleport(target, teleportLocation).thenAccept(arrived -> {
+            if (!arrived) {
+                if (admin.isOnline()) {
+                    admin.sendMessage(ChatColor.RED + plugin.message("admin-beds-teleport-failed",
+                            "Could not teleport the player to that bed."));
+                }
+                return;
+            }
 
-        if (target.getUniqueId().equals(admin.getUniqueId())) {
-            admin.sendMessage(ChatColor.YELLOW + plugin.message("admin-beds-teleport-self-success",
-                    "Teleported to {1}'s bed.").replace("{1}", ownerName));
-        } else {
-            admin.sendMessage(ChatColor.YELLOW + plugin.message("admin-beds-teleport-other-success",
-                    "Teleported {1} to {2}'s bed.")
-                    .replace("{1}", target.getName())
-                    .replace("{2}", ownerName));
-            target.sendMessage(ChatColor.YELLOW + plugin.message("admin-beds-teleport-target-message",
-                    "An admin teleported you to {1}'s bed.").replace("{1}", ownerName));
-        }
-
-        AuditLog.logAdminTeleport(admin, owner, target, entry.uuid(), entry.bedData());
+            AuditLog.logAdminTeleport(admin, owner, target, bedUuid, point, bypassedWorldPolicy);
+            boolean self = target.getUniqueId().equals(admin.getUniqueId());
+            if (admin.isOnline()) {
+                if (self) {
+                    admin.sendMessage(ChatColor.YELLOW + plugin.message("admin-beds-teleport-self-success",
+                            "Teleported to {1}'s bed.").replace("{1}", ownerName));
+                } else {
+                    admin.sendMessage(ChatColor.YELLOW + plugin.message("admin-beds-teleport-other-success",
+                            "Teleported {1} to {2}'s bed.")
+                            .replace("{1}", target.getName())
+                            .replace("{2}", ownerName));
+                }
+                if (originalMenu.equals(admin.getOpenInventory().getTopInventory())) {
+                    onSuccess.run();
+                }
+            }
+            if (!self && target.isOnline()) {
+                target.sendMessage(ChatColor.YELLOW + plugin.message("admin-beds-teleport-target-message",
+                        "An admin teleported you to {1}'s bed.").replace("{1}", ownerName));
+            }
+        });
         return true;
     }
 
     private static boolean grantRespawnPointToPlayer(Player admin, OfflinePlayer target, OfflinePlayer owner,
-            String bedUuid) {
+            String bedUuid, boolean transferOwnership) {
+        if (!plugin.hasAdminPermission(admin)) {
+            sendPermissionDenied(admin);
+            return false;
+        }
+        if (owner.getUniqueId().equals(target.getUniqueId()) || !isKnownPlayer(target)) {
+            admin.sendMessage(ChatColor.RED + plugin.message("player-not-found", "Player not found!"));
+            return false;
+        }
         String ownerName = PlayerUtils.getOfflinePlayerName(owner);
         String targetName = PlayerUtils.getOfflinePlayerName(target);
         var store = plugin.getPlayerBedStore();
-        boolean transferOwnership = plugin.getConfig().getBoolean("exclusive-bed");
+        if (store.importLegacyBeds(target).failed()) {
+            sendLegacyImportFailure(admin);
+            return false;
+        }
         OwnershipChange change;
         try {
             BedData point = store.readOwnedPoint(owner.getUniqueId(), bedUuid);
             if (point == null) {
                 return sendGrantSourceMissing(admin);
             }
-            BedStatus status = resolveStatus(bedUuid, point);
+            // Verify the selected point before entering the ownership transaction, which rechecks its loaded UUID.
+            BedStatus status = resolveStatus(inspectRespawnPoint(point, bedUuid));
             if (!status.isPointVerified()) {
                 admin.sendMessage(ChatColor.RED + status.pointUnavailableMessage(plugin));
                 return false;
@@ -854,6 +987,15 @@ public class AdminBedsMenuHandler implements Listener {
             return false;
         }
 
+        if (change.status() == OwnershipStatus.POINT_MISSING || change.status() == OwnershipStatus.POINT_UNVERIFIABLE) {
+            BedStatus status = change.status() == OwnershipStatus.POINT_MISSING ? BedStatus.MISSING : BedStatus.UNVERIFIABLE;
+            admin.sendMessage(ChatColor.RED + status.pointUnavailableMessage(plugin));
+            return false;
+        }
+        if (change.status() == OwnershipStatus.POLICY_CHANGED) {
+            sendGrantModeChanged(admin);
+            return false;
+        }
         if (change.status() != OwnershipStatus.COMMITTED) {
             return sendGrantSourceMissing(admin);
         }
@@ -879,6 +1021,11 @@ public class AdminBedsMenuHandler implements Listener {
         admin.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
                 "That player no longer has that bed saved."));
         return false;
+    }
+
+    private static void sendGrantModeChanged(Player admin) {
+        admin.sendMessage(ChatColor.RED + plugin.message("admin-beds-grant-mode-changed",
+                "Ownership settings have changed. Choose the grant again under the current settings."));
     }
 
     private static OfflinePlayer getOwner(UUID ownerId) {
@@ -944,7 +1091,7 @@ public class AdminBedsMenuHandler implements Listener {
                 .thenComparing(player -> player.getUniqueId().toString());
     }
 
-    private static List<BedMenuEntry> getOwnerBedEntries(OfflinePlayer owner) {
+    private static List<BedMenuEntry> getOwnerBedEntries(OfflinePlayer owner, boolean loadChunks) {
         PlayerBedsData playerBedsData = getPlayerBedsData(owner);
         if (playerBedsData == null || playerBedsData.getPlayerBedData() == null) {
             return List.of();
@@ -962,15 +1109,17 @@ public class AdminBedsMenuHandler implements Listener {
         int index = 1;
         for (Map.Entry<String, BedData> entry : sortedBeds) {
             BedData bedData = entry.getValue();
-            BedStatus status = resolveStatus(entry.getKey(), bedData);
-            entries.add(BedMenuEntry.create(plugin, entry.getKey(), bedData, index, status));
+            var inspection = loadChunks ? inspectRespawnPoint(bedData, entry.getKey())
+                    : inspectLoadedRespawnPoint(bedData, entry.getKey());
+            entries.add(BedMenuEntry.create(plugin, entry.getKey(), bedData, index, resolveStatus(inspection), 0L,
+                    inspection.blockData()));
             index++;
         }
         return entries;
     }
 
-    private static BedMenuEntry getOwnerBedEntry(OfflinePlayer owner, String bedUuid) {
-        for (BedMenuEntry entry : getOwnerBedEntries(owner)) {
+    private static BedMenuEntry getOwnerBedEntry(Player admin, OfflinePlayer owner, String bedUuid) {
+        for (BedMenuEntry entry : getOwnerBedEntries(owner, !plugin.getBedrockMenus().isBedrockPlayer(admin))) {
             if (entry.uuid().equalsIgnoreCase(bedUuid)) {
                 return entry;
             }
@@ -978,15 +1127,14 @@ public class AdminBedsMenuHandler implements Listener {
         return null;
     }
 
-    private static BedStatus resolveStatus(String uuid, BedData bedData) {
-        Presence presence = verifyRespawnPoint(bedData, uuid);
-        if (presence == Presence.UNVERIFIABLE) {
+    private static BedStatus resolveStatus(PointInspection inspection) {
+        if (inspection.presence() == Presence.UNVERIFIABLE) {
             return BedStatus.UNVERIFIABLE;
         }
-        if (presence == Presence.ABSENT) {
+        if (inspection.presence() == Presence.ABSENT) {
             return BedStatus.MISSING;
         }
-        if (bedData.isRespawnAnchor() && getRespawnAnchorCharges(bedData) <= 0) {
+        if (inspection.blockData() instanceof RespawnAnchor anchor && anchor.getCharges() == 0) {
             return BedStatus.DEPLETED;
         }
         return BedStatus.AVAILABLE;
@@ -1042,23 +1190,7 @@ public class AdminBedsMenuHandler implements Listener {
         return title + ": " + entry.displayName();
     }
 
-    private static String getStringData(ItemStack clickedItem, String key) {
-        if (clickedItem == null || !clickedItem.hasItemMeta()) {
-            return null;
-        }
-        return switch (key) {
-            case "admin-owner" -> clickedItem.getItemMeta().getPersistentDataContainer()
-                    .get(PluginKeys.adminOwner(), PersistentDataType.STRING);
-            case "admin-bed" -> clickedItem.getItemMeta().getPersistentDataContainer()
-                    .get(PluginKeys.adminBed(), PersistentDataType.STRING);
-            case "admin-target" -> clickedItem.getItemMeta().getPersistentDataContainer()
-                    .get(PluginKeys.adminTarget(), PersistentDataType.STRING);
-            default -> null;
-        };
-    }
-
-    private static UUID getUuidData(ItemStack clickedItem, String key) {
-        String value = getStringData(clickedItem, key);
+    private static UUID parseUuid(String value) {
         if (value == null) {
             return null;
         }

@@ -9,9 +9,8 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
-import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.plugin.IllegalPluginAccessException;
 
-import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -27,7 +26,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -45,55 +46,94 @@ public class UpdateChecker implements Listener {
     private static final Pattern ALPHA_PATTERN = Pattern.compile("(?i)alpha");
 
     private final RustBeds plugin;
-    private final HttpClient httpClient;
-    private final AtomicBoolean checkRunning = new AtomicBoolean(false);
-    private BukkitTask activeTask;
-    private volatile UpdateNotice lastNotice;
+    private final Function<HttpRequest, CompletableFuture<HttpResponse<String>>> sendRequest;
+    // Only the generation is read by the HTTP completion thread.
+    private volatile long settingsGeneration;
+    private CompletableFuture<HttpResponse<String>> activeRequest;
+    private UpdateNotice lastNotice;
+    private boolean stopped;
 
     public UpdateChecker(RustBeds plugin) {
+        this(plugin, createTransport());
+    }
+
+    UpdateChecker(RustBeds plugin, Function<HttpRequest, CompletableFuture<HttpResponse<String>>> sendRequest) {
         this.plugin = plugin;
-        this.httpClient = HttpClient.newBuilder()
+        this.sendRequest = sendRequest;
+    }
+
+    private static Function<HttpRequest, CompletableFuture<HttpResponse<String>>> createTransport() {
+        HttpClient client = HttpClient.newBuilder()
                 .connectTimeout(REQUEST_TIMEOUT)
                 .build();
+        return request -> client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
     }
 
     public void checkForUpdates() {
+        if (stopped || activeRequest != null) {
+            return;
+        }
+
         UpdateCheckerSettings settings = readSettings();
         if (!settings.enabled()) {
             lastNotice = null;
             return;
         }
 
-        if (!checkRunning.compareAndSet(false, true)) {
-            return;
-        }
-
-        activeTask = Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-            try {
-                Optional<UpdateNotice> notice = fetchLatestUpdate(settings);
-                Bukkit.getScheduler().runTask(plugin, () -> applyNotice(notice.orElse(null)));
-            } catch (Exception exception) {
-                plugin.getLogger().warning("Could not check Modrinth for RustBeds updates: "
-                        + exception.getMessage());
-            } finally {
-                checkRunning.set(false);
-            }
-        });
+        long generation = settingsGeneration;
+        activeRequest = sendRequest.apply(buildRequest(settings));
+        activeRequest.thenApply(response -> readResponse(settings, response))
+                .whenComplete((result, failure) -> queueResult(generation, result, failure));
     }
 
     public void reload() {
-        lastNotice = null;
+        invalidateRequests();
         checkForUpdates();
     }
 
     public void shutdown() {
-        BukkitTask task = activeTask;
-        if (task != null) {
-            task.cancel();
-            activeTask = null;
-        }
+        stopped = true;
+        invalidateRequests();
+    }
+
+    private void invalidateRequests() {
+        settingsGeneration++;
         lastNotice = null;
-        checkRunning.set(false);
+        var request = activeRequest;
+        activeRequest = null;
+        if (request != null) {
+            request.cancel(true);
+        }
+    }
+
+    private void queueResult(long generation, CheckResult result, Throwable failure) {
+        if (generation != settingsGeneration) {
+            return;
+        }
+
+        try {
+            Bukkit.getScheduler().runTask(plugin, () -> completeCheck(generation, result, failure));
+        } catch (IllegalPluginAccessException ignored) {
+            // Paper can mark the plugin disabled before onDisable invalidates the generation.
+        }
+    }
+
+    private void completeCheck(long generation, CheckResult result, Throwable failure) {
+        if (generation != settingsGeneration) {
+            return;
+        }
+
+        activeRequest = null;
+        if (failure != null) {
+            Throwable cause = failure instanceof CompletionException ? failure.getCause() : failure;
+            plugin.getLogger().warning("Could not check Modrinth for RustBeds updates: " + cause.getMessage());
+            return;
+        }
+
+        if (result.warning() != null) {
+            plugin.getLogger().warning(result.warning());
+        }
+        applyNotice(result.notice());
     }
 
     @EventHandler
@@ -121,32 +161,33 @@ public class UpdateChecker implements Listener {
                 plugin.getPluginMeta().getVersion(), plugin.getPluginFileName());
     }
 
-    private Optional<UpdateNotice> fetchLatestUpdate(UpdateCheckerSettings settings)
-            throws IOException, InterruptedException {
+    private HttpRequest buildRequest(UpdateCheckerSettings settings) {
         URI requestUri = URI.create(MODRINTH_API_BASE + encodePath(settings.project())
                 + "/version?loaders=" + encodeQueryValue(DEFAULT_LOADER_FILTER)
                 + "&include_changelog=false");
-        HttpRequest request = HttpRequest.newBuilder(requestUri)
+        return HttpRequest.newBuilder(requestUri)
                 .timeout(REQUEST_TIMEOUT)
                 .header("Accept", "application/json")
                 .header("User-Agent", "RustBeds/" + settings.currentVersion()
                         + " (https://github.com/HappySpleen/RustBeds)")
                 .GET()
                 .build();
+    }
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    private CheckResult readResponse(UpdateCheckerSettings settings, HttpResponse<String> response) {
         if (response.statusCode() == 404) {
-            plugin.getLogger().warning("Could not check RustBeds updates: Modrinth project '"
+            return new CheckResult(null, "Could not check RustBeds updates: Modrinth project '"
                     + settings.project() + "' was not found.");
-            return Optional.empty();
         }
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            plugin.getLogger().warning("Could not check RustBeds updates: Modrinth returned HTTP "
+            return new CheckResult(null, "Could not check RustBeds updates: Modrinth returned HTTP "
                     + response.statusCode() + ".");
-            return Optional.empty();
         }
+        return new CheckResult(findLatestUpdate(settings, response.body()).orElse(null), null);
+    }
 
-        ModrinthVersion[] versions = GSON.fromJson(response.body(), ModrinthVersion[].class);
+    private Optional<UpdateNotice> findLatestUpdate(UpdateCheckerSettings settings, String responseBody) {
+        ModrinthVersion[] versions = GSON.fromJson(responseBody, ModrinthVersion[].class);
         if (versions == null || versions.length == 0) {
             return Optional.empty();
         }
@@ -382,6 +423,9 @@ public class UpdateChecker implements Listener {
 
     private record UpdateCheckerSettings(boolean enabled, boolean notifyAdmins, String project, String currentVersion,
             String currentFileName) {
+    }
+
+    private record CheckResult(UpdateNotice notice, String warning) {
     }
 
     private record UpdateNotice(UpdateChannel channel, String displayVersion, String versionNumber,

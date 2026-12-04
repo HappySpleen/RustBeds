@@ -122,7 +122,7 @@ final class ConfigMigrationChecks {
                 "normal forward migration commits and keeps configured values");
         require("España".equals(migrated.getString("custom.description")), "forward migration kept custom UTF-8 data");
         require(migrated.getDouble("safe-location-search.vertical-radius-blocks") == 0.5
-                        && migrated.getDouble("safe-location-search.required-space-height-blocks") == 1.5,
+                        && migrated.getDouble("safe-location-search.required-space-height-blocks") == 1.8,
                 "known historical defaults migrate to the new schema");
         require(backupFiles().size() == backupCount + 1 && hasBackup(previous),
                 "forward migration published a byte-for-byte backup of the old config");
@@ -141,11 +141,17 @@ final class ConfigMigrationChecks {
         int backupCount = backupFiles().size();
         for (String version : List.of(Integer.toString(supportedVersion + 1), "2147483648",
                 "9223372036854775808")) {
-            String newer = fixture(version, true).replace("\n", "\r\n");
+            String newer = fixture(version, true)
+                    .replace("required-space-height-blocks: 1.625", "required-space-height-blocks: 1.8")
+                    .replace("\n", "\r\n");
             Files.writeString(config, newer);
             mergeConfig();
             require(Files.readString(config).equals(newer), "downgrade preserved the newer config byte-for-byte");
         }
+        String invalid = fixture(Integer.toString(supportedVersion + 1), true);
+        Files.writeString(config, invalid);
+        expectMergeFailure("safe-location-search.required-space-height-blocks");
+        require(Files.readString(config).equals(invalid), "invalid newer settings were preserved for repair");
         require(backupFiles().size() == backupCount, "attempted downgrade made no config backup for an unchanged file");
         requireNoTempFiles();
     }

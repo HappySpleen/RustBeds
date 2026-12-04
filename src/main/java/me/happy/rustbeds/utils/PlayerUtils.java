@@ -3,12 +3,10 @@ package me.happy.rustbeds.utils;
 import me.happy.rustbeds.RustBeds;
 import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.PlayerBedsData;
-import org.bukkit.Bukkit;
+import me.happy.rustbeds.utils.PlayerBedStore.RegistrationStatus;
 import org.bukkit.ChatColor;
-import org.bukkit.Location;
-import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.OfflinePlayer;
-import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
 import org.bukkit.persistence.PersistentDataContainer;
@@ -21,57 +19,59 @@ import java.sql.SQLException;
 import java.util.Comparator;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 
-import static me.happy.rustbeds.utils.BedsUtils.checkIfIsRespawnPoint;
 import static me.happy.rustbeds.utils.BedsUtils.checksIfBedExists;
-import static me.happy.rustbeds.utils.BedsUtils.getMaxNumberOfBeds;
-import static me.happy.rustbeds.utils.BedsUtils.getOrCreateRespawnPointUuid;
-import static me.happy.rustbeds.utils.BedsUtils.readRespawnPointUuid;
+import static me.happy.rustbeds.utils.BedsUtils.getRegistrationPoint;
 
 public class PlayerUtils {
 
-    private static final int RESPAWN_MENU_DARKNESS_TICKS = 20 * 60 * 60;
+    private static final int RESPAWN_MENU_EFFECT_TICKS = 20 * 60 * 60;
 
     static RustBeds plugin = RustBeds.getInstance();
 
-    public static String locationToString(Location loc) {
-        return loc.getWorld().getName() + ":" + loc.getX() + ":" + loc.getY() + ":" + loc.getZ()
-                + ":" + loc.getYaw() + ":" + loc.getPitch();
+    public static String writePendingSpawn(Player player, PendingSpawn destination) {
+        String encoded = destination.encode();
+        player.getPersistentDataContainer().set(PluginKeys.spawnLoc(), PersistentDataType.STRING, encoded);
+        return encoded;
     }
 
-    public static Location stringToLocation(String locString) {
-        String[] loc = locString.split(":");
-        // Pending respawns saved by older versions only contain the world and coordinates.
-        float yaw = loc.length >= 6 ? Float.parseFloat(loc[4]) : 0.0f;
-        float pitch = loc.length >= 6 ? Float.parseFloat(loc[5]) : 0.0f;
-        return new Location(Bukkit.getWorld(loc[0]), Double.parseDouble(loc[1]), Double.parseDouble(loc[2]),
-                Double.parseDouble(loc[3]), yaw, pitch);
+    public static String readPendingSpawn(Player player) {
+        return savedProperty(player.getPersistentDataContainer(), PluginKeys.spawnLoc(), PersistentDataType.STRING);
     }
 
-    public static void setPropPlayer(Player p) {
-
-        PersistentDataContainer playerData = p.getPersistentDataContainer();
-        if (!playerData.has(PluginKeys.hasProp(), PersistentDataType.BOOLEAN)) {
-            p.setInvulnerable(true);
-
-            playerData.set(PluginKeys.isInvisible(), PersistentDataType.BOOLEAN, p.isInvisible());
-            p.setInvisible(true);
-
-            playerData.set(PluginKeys.canPickupItems(), PersistentDataType.BOOLEAN, p.getCanPickupItems());
-            p.setCanPickupItems(false);
-
-            if (plugin.getConfig().getBoolean("spawn-on-sky")) {
-                playerData.set(PluginKeys.allowFly(), PersistentDataType.BOOLEAN, p.getAllowFlight());
-                p.setAllowFlight(true);
-                p.setFlying(true);
+    public static void setPropPlayer(Player player) {
+        PersistentDataContainer data = player.getPersistentDataContainer();
+        if (Boolean.TRUE.equals(savedProperty(data, PluginKeys.hasProp(), PersistentDataType.BOOLEAN))) {
+            if (data.has(PluginKeys.respawnMenuInvulnerability(), PersistentDataType.BOOLEAN)) {
+                return;
             }
-            applyRespawnMenuDarkness(p);
-            playerData.set(PluginKeys.lastWalkSpeed(), PersistentDataType.FLOAT, p.getWalkSpeed());
-            p.setWalkSpeed(0);
-
-            playerData.set(PluginKeys.hasProp(), PersistentDataType.BOOLEAN, true);
+            // Recover a legacy snapshot or an effect still awaiting cleanup before taking a new snapshot.
+            undoPropPlayer(player);
         }
+
+        boolean enableFlight = plugin.getConfig().getBoolean("spawn-on-sky");
+        data.set(PluginKeys.respawnMenuInvulnerability(), PersistentDataType.BOOLEAN, player.isInvulnerable());
+        data.set(PluginKeys.isInvisible(), PersistentDataType.BOOLEAN, player.isInvisible());
+        data.set(PluginKeys.canPickupItems(), PersistentDataType.BOOLEAN, player.getCanPickupItems());
+        data.set(PluginKeys.lastWalkSpeed(), PersistentDataType.FLOAT, player.getWalkSpeed());
+        if (enableFlight) {
+            data.set(PluginKeys.allowFly(), PersistentDataType.BOOLEAN, player.getAllowFlight());
+            data.set(PluginKeys.respawnMenuFlying(), PersistentDataType.BOOLEAN, player.isFlying());
+        }
+        data.set(PluginKeys.hasProp(), PersistentDataType.BOOLEAN, true);
+
+        player.setInvulnerable(true);
+        player.setInvisible(true);
+        player.setCanPickupItems(false);
+        player.setWalkSpeed(0);
+        if (enableFlight) {
+            player.setAllowFlight(true);
+            player.setFlying(true);
+        }
+        applyMenuEffect(player, data, PluginKeys.respawnMenuOwnsDarkness(), PotionEffectType.DARKNESS);
+        applyMenuEffect(player, data, PluginKeys.respawnMenuOwnsBlindness(), PotionEffectType.BLINDNESS);
     }
 
     public static void holdRespawnInSky(Player player) {
@@ -86,64 +86,86 @@ public class PlayerUtils {
         player.setFallDistance(0);
     }
 
-    public static void undoPropPlayer(Player p) {
-
-        PersistentDataContainer playerData = p.getPersistentDataContainer();
-        if (playerData.has(PluginKeys.hasProp(), PersistentDataType.BOOLEAN)) {
-            playerData.remove(PluginKeys.hasProp());
-
-            p.setInvulnerable(false);
-            p.setInvisible(playerData.get(PluginKeys.isInvisible(), PersistentDataType.BOOLEAN));
-            p.setCanPickupItems(playerData.get(PluginKeys.canPickupItems(), PersistentDataType.BOOLEAN));
-
-            playerData.remove(PluginKeys.isInvisible());
-            playerData.remove(PluginKeys.canPickupItems());
-
-            p.setWalkSpeed(playerData.get(PluginKeys.lastWalkSpeed(), PersistentDataType.FLOAT));
-            playerData.remove(PluginKeys.lastWalkSpeed());
-            clearRespawnMenuDarkness(p);
-
-            Boolean allowedFlight = playerData.get(PluginKeys.allowFly(), PersistentDataType.BOOLEAN);
-            if (allowedFlight != null) {
-                p.setFlying(false);
-                p.setAllowFlight(allowedFlight);
-                playerData.remove(PluginKeys.allowFly());
-            }
-
-            Boolean hadGravity = playerData.get(PluginKeys.respawnMenuGravity(), PersistentDataType.BOOLEAN);
-            if (hadGravity != null) {
-                p.setGravity(hadGravity);
-                playerData.remove(PluginKeys.respawnMenuGravity());
-            }
-
-            p.closeInventory();
+    public static void undoPropPlayer(Player player) {
+        PersistentDataContainer data = player.getPersistentDataContainer();
+        if (!Boolean.TRUE.equals(savedProperty(data, PluginKeys.hasProp(), PersistentDataType.BOOLEAN))) {
+            return;
         }
 
+        restoreProperty(data, PluginKeys.respawnMenuInvulnerability(), PersistentDataType.BOOLEAN,
+                player::setInvulnerable);
+        restoreProperty(data, PluginKeys.isInvisible(), PersistentDataType.BOOLEAN, player::setInvisible);
+        restoreProperty(data, PluginKeys.canPickupItems(), PersistentDataType.BOOLEAN, player::setCanPickupItems);
+        restoreProperty(data, PluginKeys.lastWalkSpeed(), PersistentDataType.FLOAT, speed -> {
+            if (Float.isFinite(speed) && speed >= -1.0f && speed <= 1.0f) {
+                player.setWalkSpeed(speed);
+            }
+        });
+        restoreProperty(data, PluginKeys.allowFly(), PersistentDataType.BOOLEAN, player::setAllowFlight);
+        restoreProperty(data, PluginKeys.respawnMenuFlying(), PersistentDataType.BOOLEAN, flying -> {
+            if (!flying || player.getAllowFlight()) {
+                player.setFlying(flying);
+            }
+        });
+        restoreProperty(data, PluginKeys.respawnMenuGravity(), PersistentDataType.BOOLEAN, player::setGravity);
+
+        boolean darknessCleared = clearMenuEffect(player, data, PluginKeys.respawnMenuOwnsDarkness(),
+                PotionEffectType.DARKNESS);
+        boolean blindnessCleared = clearMenuEffect(player, data, PluginKeys.respawnMenuOwnsBlindness(),
+                PotionEffectType.BLINDNESS);
+        if (darknessCleared && blindnessCleared) {
+            data.remove(PluginKeys.hasProp());
+        }
     }
 
-    private static void applyRespawnMenuDarkness(Player p) {
-        p.addPotionEffect(new PotionEffect(PotionEffectType.DARKNESS, RESPAWN_MENU_DARKNESS_TICKS, 1,
-                false, false, false));
-        p.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, RESPAWN_MENU_DARKNESS_TICKS, 1,
-                false, false, false));
+    private static <T> T savedProperty(PersistentDataContainer data, NamespacedKey key, PersistentDataType<?, T> type) {
+        return data.has(key, type) ? data.get(key, type) : null;
     }
 
-    private static void clearRespawnMenuDarkness(Player p) {
-        p.removePotionEffect(PotionEffectType.DARKNESS);
-        p.removePotionEffect(PotionEffectType.BLINDNESS);
+    private static <T> void restoreProperty(PersistentDataContainer data, NamespacedKey key,
+            PersistentDataType<?, T> type, Consumer<T> restore) {
+        T value = savedProperty(data, key, type);
+        if (value != null) {
+            restore.accept(value);
+        }
+        data.remove(key);
     }
 
-    public static Location getPlayerRespawnLoc(Player p) {
-        Location loc = p.getLocation();
-        PersistentDataContainer playerData = p.getPersistentDataContainer();
-        if (playerData.has(PluginKeys.spawnLoc(), PersistentDataType.STRING)) {
-            Location playerRespawnLocation = stringToLocation(
-                    playerData.get(PluginKeys.spawnLoc(), PersistentDataType.STRING));
-            if (playerRespawnLocation != null) {
-                loc = playerRespawnLocation;
+    private static void applyMenuEffect(Player player, PersistentDataContainer data, NamespacedKey ownership,
+            PotionEffectType type) {
+        // Preserve the existing effect, including its running duration and any hidden effects.
+        if (player.getPotionEffect(type) != null) {
+            return;
+        }
+        data.set(ownership, PersistentDataType.BOOLEAN, true);
+        if (!player.addPotionEffect(new PotionEffect(type, RESPAWN_MENU_EFFECT_TICKS, 1, false, false, false))) {
+            data.remove(ownership);
+        }
+    }
+
+    private static boolean clearMenuEffect(Player player, PersistentDataContainer data, NamespacedKey ownership,
+            PotionEffectType type) {
+        if (Boolean.TRUE.equals(savedProperty(data, ownership, PersistentDataType.BOOLEAN))
+                && isMenuEffect(player.getPotionEffect(type))) {
+            player.removePotionEffect(type);
+            if (isMenuEffect(player.getPotionEffect(type))) {
+                return false;
             }
         }
-        return loc;
+        data.remove(ownership);
+        return true;
+    }
+
+    private static boolean isMenuEffect(PotionEffect effect) {
+        return effect != null && effect.getAmplifier() == 1
+                && effect.getDuration() > 0 && effect.getDuration() <= RESPAWN_MENU_EFFECT_TICKS
+                && !effect.isAmbient() && !effect.hasParticles() && !effect.hasIcon()
+                && effect.getHiddenPotionEffect() == null;
+    }
+
+    public static String getRespawnWorldName(Player player) {
+        PendingSpawn pending = PendingSpawn.decode(readPendingSpawn(player));
+        return pending == null ? player.getWorld().getName() : pending.worldName();
     }
 
     public static PlayerBedsData loadPlayerBedsData(Player p) {
@@ -203,14 +225,16 @@ public class PlayerUtils {
         return getPlayerBedsCount(player, plugin.getPlayerBedStore().readPlayerBeds(player.getUniqueId()));
     }
 
-    private static int getPlayerBedsCount(Player player, PlayerBedsData playerBedsData) {
+    static int getPlayerBedsCount(Player player, PlayerBedsData playerBedsData) {
         boolean linkWorlds = plugin.getConfig().getBoolean("link-worlds");
-        World world = linkWorlds ? null : getPlayerRespawnLoc(player).getWorld();
-        String worldName = world == null ? null : world.getName();
+        return countSavedPoints(playerBedsData, linkWorlds ? null : getRespawnWorldName(player));
+    }
+
+    static int countSavedPoints(PlayerBedsData playerBedsData, String worldName) {
         int playerBedsCount = 0;
         for (Map.Entry<String, BedData> entry : playerBedsData.getPlayerBedData().entrySet()) {
             BedData bedData = entry.getValue();
-            if (bedData == null || (!linkWorlds && !bedData.getBedWorld().equalsIgnoreCase(worldName))) {
+            if (bedData == null || (worldName != null && !bedData.getBedWorld().equalsIgnoreCase(worldName))) {
                 continue;
             }
 
@@ -222,53 +246,40 @@ public class PlayerUtils {
     }
 
     public static void registerRespawnPoint(Player player, Block block, BedData.RespawnPointType type) {
-        Block point = checkIfIsRespawnPoint(block);
         boolean anchor = type == BedData.RespawnPointType.ANCHOR;
-        if (point == null || anchor != (point.getType() == Material.RESPAWN_ANCHOR)) {
+        if (block == null || block.getWorld() != player.getWorld() || !plugin.isWorldEnabled(block.getWorld().getName())
+                || (anchor && !plugin.getConfig().getBoolean("respawn-anchors-enabled"))) {
+            return;
+        }
+        Block point = getRegistrationPoint(block, type);
+        if (point == null) {
+            return;
+        }
+        RegistrationStatus status;
+        try {
+            status = plugin.getPlayerBedStore().registerRespawnPoint(player, point, type);
+        } catch (SQLException | RuntimeException exception) {
+            plugin.getLogger().log(Level.WARNING, "Could not register a respawn point for " + player.getUniqueId(),
+                    exception);
+            player.sendMessage(ChatColor.RED + plugin.message("respawn-point-registration-unavailable",
+                    "Could not register this respawn point. Please try again later."));
             return;
         }
 
-        UUID playerId = player.getUniqueId();
-        PlayerBedStore store = plugin.getPlayerBedStore();
-        try {
-            // Startup and join handle legacy migration. Quota checks only read saved rows.
-            PlayerBedsData savedPoints = store.readPlayerBeds(playerId);
-            if (savedPoints.getPlayerBedData().isEmpty() && store.hasPendingLegacyBeds(player)) {
-                sendLegacyImportFailure(player);
-                return;
+        switch (status) {
+            case REGISTERED -> {
+                String message = plugin.registrationSuccessMessage(type);
+                player.sendMessage(anchor ? ChatColor.YELLOW + message : message);
             }
-            String uuid = readRespawnPointUuid(point);
-            if (uuid != null && savedPoints.hasBed(uuid)) {
-                return;
+            case ALREADY_OWNED -> {
             }
-            if (getPlayerBedsCount(player, savedPoints) >= getMaxNumberOfBeds(player)) {
-                player.sendMessage(ChatColor.RED + plugin.message("max-beds-message",
-                        "You have reached the maximum amount of saved beds."));
-                return;
-            }
-            if (uuid != null && plugin.getConfig().getBoolean("exclusive-bed")
-                    && store.hasOwnerOtherThan(uuid, playerId)) {
-                player.sendMessage(ChatColor.RED + plugin.message(
-                        anchor ? "anchor-already-has-owner" : "bed-already-has-owner",
-                        anchor ? "This respawn anchor already belongs to another player."
-                                : "This bed already belongs to another player."));
-                return;
-            }
-            if (uuid == null) {
-                uuid = getOrCreateRespawnPointUuid(point, UUID.randomUUID().toString());
-                if (uuid == null) {
-                    throw new SQLException("Could not assign a UUID to the respawn point");
-                }
-            }
-
-            savedPoints.setNewRespawnPoint(player, block, uuid, type);
-            store.writePlayerBeds(playerId, savedPoints);
-            String message = plugin.registrationSuccessMessage(type);
-            player.sendMessage(anchor ? ChatColor.YELLOW + message : message);
-        } catch (SQLException exception) {
-            plugin.getLogger().log(Level.WARNING, "Could not register a respawn point for " + playerId, exception);
-            player.sendMessage(ChatColor.RED + plugin.message("respawn-point-registration-unavailable",
-                    "Could not register this respawn point. Please try again later."));
+            case LEGACY_PENDING -> sendLegacyImportFailure(player);
+            case AT_LIMIT -> player.sendMessage(ChatColor.RED + plugin.message("max-beds-message",
+                    "You have reached the maximum amount of saved beds."));
+            case EXCLUSIVE_OWNER -> player.sendMessage(ChatColor.RED + plugin.message(
+                    anchor ? "anchor-already-has-owner" : "bed-already-has-owner",
+                    anchor ? "This respawn anchor already belongs to another player."
+                            : "This bed already belongs to another player."));
         }
     }
 
@@ -298,6 +309,11 @@ public class PlayerUtils {
 
     public static boolean isOnlinePlayer(OfflinePlayer player) {
         return player != null && player.isOnline();
+    }
+
+    public static boolean isKnownPlayer(OfflinePlayer player) {
+        Player online = player.getPlayer();
+        return (online != null && online.isOnline() && online.isConnected()) || player.hasPlayedBefore();
     }
 
 }

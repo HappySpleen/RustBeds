@@ -10,13 +10,23 @@ public final class RespawnMenuHolder implements InventoryHolder {
     private final ViewType viewType;
     private final int page;
     private final String bedUuid;
+    private final boolean transferOwnership;
     private Inventory inventory;
 
     public RespawnMenuHolder(UUID playerId, ViewType viewType, int page, String bedUuid) {
+        this(playerId, viewType, page, bedUuid, false);
+    }
+
+    public RespawnMenuHolder(UUID playerId, ViewType viewType, int page, String bedUuid, boolean transferOwnership) {
         this.playerId = playerId;
         this.viewType = viewType;
         this.page = page;
         this.bedUuid = bedUuid;
+        this.transferOwnership = transferOwnership;
+    }
+
+    public boolean transfersOwnership() {
+        return transferOwnership;
     }
 
     public UUID getPlayerId() {

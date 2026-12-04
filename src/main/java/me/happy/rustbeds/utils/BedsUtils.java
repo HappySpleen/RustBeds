@@ -7,11 +7,14 @@ import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.type.Bed;
 import org.bukkit.block.data.type.RespawnAnchor;
 import org.bukkit.entity.Player;
 import org.bukkit.permissions.PermissionAttachmentInfo;
 
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.UUID;
 import java.util.logging.Level;
@@ -29,63 +32,102 @@ public class BedsUtils {
         UNVERIFIABLE
     }
 
+    public record PointInspection(Presence presence, BlockData blockData) {
+    }
+
     public static Presence checksIfBedExists(BedData savedPoint, String uuid) {
         // Loading a chunk during a quota check can run the legacy bed data fixer.
-        return verifyRespawnPoint(savedPoint, uuid, false);
+        return inspectLoadedRespawnPoint(savedPoint, uuid).presence();
     }
 
     public static Presence verifyRespawnPoint(BedData savedPoint, String uuid) {
-        return verifyRespawnPoint(savedPoint, uuid, true);
+        return inspectRespawnPoint(savedPoint, uuid).presence();
     }
 
-    private static Presence verifyRespawnPoint(BedData savedPoint, String uuid, boolean loadChunks) {
-        Location location = savedPoint.getBedLocation();
-        if (location == null || location.getWorld() == null) {
-            return Presence.UNVERIFIABLE;
-        }
+    public static PointInspection inspectLoadedRespawnPoint(BedData savedPoint, String uuid) {
+        return inspectRespawnPoint(savedPoint, uuid, false);
+    }
 
+    public static PointInspection inspectRespawnPoint(BedData savedPoint, String uuid) {
+        return inspectRespawnPoint(savedPoint, uuid, true);
+    }
+
+    private static PointInspection inspectRespawnPoint(BedData savedPoint, String uuid, boolean loadChunks) {
+        Location location = savedPoint.getBedLocation();
+        if (location == null || !location.isWorldLoaded()) {
+            return new PointInspection(Presence.UNVERIFIABLE, null);
+        }
         World world = location.getWorld();
         if (!loadChunks && !world.isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)) {
-            return Presence.UNVERIFIABLE;
+            return new PointInspection(Presence.UNVERIFIABLE, null);
         }
         Block block = world.getBlockAt(location);
-        if (!savedPoint.isRespawnAnchor() && !loadChunks
-                && block.getBlockData() instanceof Bed bed && bed.getPart() == Bed.Part.FOOT
-                && !world.isChunkLoaded((block.getX() + bed.getFacing().getModX()) >> 4,
-                        (block.getZ() + bed.getFacing().getModZ()) >> 4)) {
-            return Presence.UNVERIFIABLE;
+        BlockData data = block.getBlockData();
+        Block point = null;
+        if (savedPoint.isRespawnAnchor()) {
+            if (data instanceof RespawnAnchor) {
+                point = block;
+            }
+        } else if (data instanceof Bed bed) {
+            BlockFace counterpart = counterpartDirection(bed);
+            if (!loadChunks && !world.isChunkLoaded((block.getX() + counterpart.getModX()) >> 4,
+                    (block.getZ() + counterpart.getModZ()) >> 4)) {
+                return new PointInspection(Presence.UNVERIFIABLE, null);
+            }
+            point = getCompleteBedHead(block, bed);
         }
-
-        Block point = savedPoint.isRespawnAnchor()
-                ? (block.getType() == Material.RESPAWN_ANCHOR ? block : null)
-                : checkIfIsBed(block);
         if (point == null) {
-            return Presence.ABSENT;
+            return new PointInspection(Presence.ABSENT, null);
         }
-
         try {
-            return uuid.equalsIgnoreCase(readRespawnPointUuid(point)) ? Presence.PRESENT : Presence.ABSENT;
+            if (uuid.equalsIgnoreCase(readRespawnPointUuid(point, savedPoint.isRespawnAnchor()))) {
+                return new PointInspection(Presence.PRESENT, data);
+            }
+            return new PointInspection(Presence.ABSENT, null);
         } catch (SQLException exception) {
             plugin.getLogger().log(Level.FINE, "Could not verify respawn point " + uuid, exception);
-            return Presence.UNVERIFIABLE;
+            return new PointInspection(Presence.UNVERIFIABLE, null);
         }
     }
 
     public static Block checkIfIsBed(Block block) {
-        if (block != null && block.getBlockData() instanceof Bed bedPart) {
-            if (bedPart.getPart() == Bed.Part.FOOT) {
-                Block head = block.getRelative(bedPart.getFacing());
-                if (head.getType() != block.getType()
-                        || !(head.getBlockData() instanceof Bed headData)
-                        || headData.getPart() != Bed.Part.HEAD
-                        || headData.getFacing() != bedPart.getFacing()) {
-                    return null;
-                }
-                return head;
-            }
+        return block != null && block.getBlockData() instanceof Bed bed ? getBedHead(block, bed) : null;
+    }
+
+    private static Block getBedHead(Block block, Bed bed) {
+        if (bed.getPart() == Bed.Part.HEAD) {
             return block;
         }
-        return null;
+        Block head = block.getRelative(bed.getFacing());
+        if (!(head.getBlockData() instanceof Bed headData) || headData.getMaterial() != bed.getMaterial()
+                || headData.getPart() != Bed.Part.HEAD || headData.getFacing() != bed.getFacing()) {
+            return null;
+        }
+        return head;
+    }
+
+    static Block getRegistrationPoint(Block block, BedData.RespawnPointType type) {
+        if (block == null) {
+            return null;
+        }
+        BlockData data = block.getBlockData();
+        if (type == BedData.RespawnPointType.ANCHOR) {
+            return data instanceof RespawnAnchor ? block : null;
+        }
+        return data instanceof Bed bed ? getCompleteBedHead(block, bed) : null;
+    }
+
+    private static Block getCompleteBedHead(Block block, Bed bed) {
+        Block other = block.getRelative(counterpartDirection(bed));
+        if (!(other.getBlockData() instanceof Bed half) || half.getMaterial() != bed.getMaterial()
+                || half.getFacing() != bed.getFacing() || half.getPart() == bed.getPart()) {
+            return null;
+        }
+        return bed.getPart() == Bed.Part.HEAD ? block : other;
+    }
+
+    private static BlockFace counterpartDirection(Bed bed) {
+        return bed.getPart() == Bed.Part.HEAD ? bed.getFacing().getOppositeFace() : bed.getFacing();
     }
 
     public static Block checkIfIsRespawnPoint(Block block) {
@@ -101,11 +143,16 @@ public class BedsUtils {
         return block.getBlockData() instanceof RespawnAnchor ? block : null;
     }
 
-    static String getOrCreateRespawnPointUuid(Block point, String generatedUuid) throws SQLException {
-        if (point.getType() == Material.RESPAWN_ANCHOR) {
-            return plugin.getRespawnAnchorStore().getOrCreateAnchorUuid(point.getLocation(), generatedUuid);
+    static String readRespawnPointUuid(Connection db, Block point, boolean anchor) throws SQLException {
+        return anchor ? RespawnAnchorStore.readAnchorUuid(db, point.getLocation()) : BedBlockStore.readUuid(db, point);
+    }
+
+    static void bindRespawnPointUuid(Connection db, Block point, boolean anchor, String uuid) throws SQLException {
+        if (anchor) {
+            RespawnAnchorStore.bind(db, point.getLocation(), uuid);
+        } else {
+            BedBlockStore.bind(db, point, uuid);
         }
-        return plugin.getBedBlockStore().getOrCreateUuid(point, generatedUuid);
     }
 
     public static String getRespawnPointUuid(Block block) {
@@ -123,55 +170,25 @@ public class BedsUtils {
     }
 
     static String readRespawnPointUuid(Block point) throws SQLException {
-        if (point.getType() == Material.RESPAWN_ANCHOR) {
+        return readRespawnPointUuid(point, point.getType() == Material.RESPAWN_ANCHOR);
+    }
+
+    // The caller supplies the captured type at the registered position, which may now be air.
+    public static String readRespawnPointUuid(Block point, boolean anchor) throws SQLException {
+        if (anchor) {
             return plugin.getRespawnAnchorStore().readAnchorUuid(point.getLocation());
         }
         return plugin.getBedBlockStore().readUuid(point);
     }
 
-    public static int getRespawnAnchorCharges(BedData savedRespawnPoint) {
-        if (savedRespawnPoint == null || !savedRespawnPoint.isRespawnAnchor()) {
-            return 0;
-        }
-
-        Location anchorLocation = savedRespawnPoint.getBedLocation();
-        if (anchorLocation == null || anchorLocation.getWorld() == null) {
-            return 0;
-        }
-
-        Block anchorBlock = anchorLocation.getWorld().getBlockAt(anchorLocation);
-        if (!(anchorBlock.getBlockData() instanceof RespawnAnchor respawnAnchor)) {
-            return 0;
-        }
-
-        return respawnAnchor.getCharges();
-    }
-
-    public static int getRespawnAnchorMaxCharges(BedData savedRespawnPoint) {
-        if (savedRespawnPoint == null || !savedRespawnPoint.isRespawnAnchor()) {
-            return 0;
-        }
-
-        Location anchorLocation = savedRespawnPoint.getBedLocation();
-        if (anchorLocation == null || anchorLocation.getWorld() == null) {
-            return 0;
-        }
-
-        Block anchorBlock = anchorLocation.getWorld().getBlockAt(anchorLocation);
-        if (!(anchorBlock.getBlockData() instanceof RespawnAnchor respawnAnchor)) {
-            return 0;
-        }
-
-        return respawnAnchor.getMaximumCharges();
-    }
-
-    public static boolean consumeRespawnAnchorCharge(BedData savedRespawnPoint, String uuid) {
-        if (savedRespawnPoint == null || !savedRespawnPoint.isRespawnAnchor()) {
+    public static boolean consumeRespawnAnchorCharge(BedData savedRespawnPoint, String selectedUuid) {
+        if (selectedUuid == null || savedRespawnPoint == null || !savedRespawnPoint.isRespawnAnchor()) {
             return false;
         }
 
         Location anchorLocation = savedRespawnPoint.getBedLocation();
-        if (anchorLocation == null || anchorLocation.getWorld() == null) {
+        if (anchorLocation == null || !anchorLocation.isWorldLoaded()
+                || !anchorLocation.getWorld().isChunkLoaded(anchorLocation.getBlockX() >> 4, anchorLocation.getBlockZ() >> 4)) {
             return false;
         }
 
@@ -179,7 +196,7 @@ public class BedsUtils {
         if (!(anchorBlock.getBlockData() instanceof RespawnAnchor respawnAnchor)) {
             return false;
         }
-        if (!uuid.equalsIgnoreCase(getRespawnPointUuid(anchorBlock))) {
+        if (!selectedUuid.equalsIgnoreCase(getRespawnPointUuid(anchorBlock))) {
             return false;
         }
         if (respawnAnchor.getCharges() <= 0) {

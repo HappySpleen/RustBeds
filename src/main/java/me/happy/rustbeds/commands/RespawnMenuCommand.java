@@ -8,9 +8,11 @@ import org.bukkit.ChatColor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
+import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
+import java.util.logging.Level;
 import java.util.stream.Collectors;
 
 import static me.happy.rustbeds.listeners.RespawnMenuHandler.openPendingRequestsMenu;
@@ -103,7 +105,14 @@ public class RespawnMenuCommand implements BasicCommand {
             return;
         }
 
-        plugin.reloadPluginSettings();
+        try {
+            plugin.reloadPluginSettings();
+        } catch (IOException exception) {
+            plugin.getLogger().log(Level.WARNING, "RustBeds settings reload failed. " + exception.getMessage(), exception);
+            sender.sendMessage(ChatColor.RED + plugin.message("beds-reload-failed",
+                    "RustBeds kept its previous settings. {1}").replace("{1}", exception.getMessage()));
+            return;
+        }
         sender.sendMessage(ChatColor.YELLOW + plugin.message("beds-reload-success",
                 "RustBeds settings reloaded from config.yml."));
     }

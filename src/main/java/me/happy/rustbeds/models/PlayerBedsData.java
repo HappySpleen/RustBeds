@@ -5,6 +5,8 @@ import org.bukkit.entity.Player;
 
 import java.io.Serializable;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -149,9 +151,13 @@ public class PlayerBedsData implements Serializable {
         if (bedData == null) {
             throw new IllegalArgumentException("Missing saved respawn point list");
         }
+        var identities = new HashSet<String>();
         for (Map.Entry<?, ?> entry : bedData.entrySet()) {
-            if (!(entry.getKey() instanceof String id) || !isUuid(id)) {
+            if (!(entry.getKey() instanceof String id) || !isPointUuid(id)) {
                 throw new IllegalArgumentException("Invalid saved respawn point UUID");
+            }
+            if (!identities.add(id.toLowerCase(Locale.ROOT))) {
+                throw new IllegalArgumentException("Duplicate saved respawn point UUID " + id);
             }
             if (!(entry.getValue() instanceof BedData point)) {
                 throw new IllegalArgumentException("Missing or invalid respawn point " + id);
@@ -165,7 +171,10 @@ public class PlayerBedsData implements Serializable {
         }
     }
 
-    private static boolean isUuid(String id) {
+    public static boolean isPointUuid(String id) {
+        if (id == null) {
+            return false;
+        }
         try {
             return UUID.fromString(id).toString().equalsIgnoreCase(id);
         } catch (IllegalArgumentException exception) {

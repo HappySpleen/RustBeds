@@ -1,9 +1,11 @@
 package me.happy.rustbeds.models;
 
+import me.happy.rustbeds.utils.PointCoordinates;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.Tag;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
@@ -30,8 +32,8 @@ public class BedData implements Serializable {
     public BedData(Block bed, Player p, RespawnPointType respawnPointType) {
         this.respawnPointType = respawnPointType;
         this.bedMaterial = bed.getType();
-        this.bedCoords = locationToString(bed.getLocation());
-        this.bedSpawnCoords = locationToString(p.getLocation());
+        this.bedCoords = PointCoordinates.fromLocation(bed.getLocation()).encodePosition();
+        this.bedSpawnCoords = PointCoordinates.fromLocation(p.getLocation()).encode();
         this.bedWorld = bed.getWorld().getName();
     }
 
@@ -59,10 +61,6 @@ public class BedData implements Serializable {
 
     public void setBedName(String bedName) {
         this.bedName = bedName;
-    }
-
-    private String locationToString(Location loc) {
-        return loc.getX() + ":" + loc.getY() + ":" + loc.getZ();
     }
 
     public Material getBedMaterial() {
@@ -115,8 +113,9 @@ public class BedData implements Serializable {
     }
 
     public String formatCoords() {
-        String[] coords = bedCoords.split(":");
-        return "X: " + formatCoord(coords[0]) + " Y: " + formatCoord(coords[1]) + " Z: " + formatCoord(coords[2]);
+        PointCoordinates coords = PointCoordinates.decode(bedCoords);
+        return coords == null || !coords.fitsBlockAddress() ? "" : "X: " + Location.locToBlock(coords.x()) + " Y: "
+                + Location.locToBlock(coords.y()) + " Z: " + Location.locToBlock(coords.z());
     }
 
     public long getBedCooldown() {
@@ -162,51 +161,36 @@ public class BedData implements Serializable {
                 bedCooldown, primary, sharedByName);
     }
 
-    void validateForStorage() {
+    public void validateForStorage() {
+        if (respawnPointType == null) {
+            throw new IllegalArgumentException("Missing respawn point type");
+        }
         Material material = getBedMaterial();
         boolean validMaterial = material != null && (isRespawnAnchor()
                 ? material == Material.RESPAWN_ANCHOR
-                : !material.isLegacy() && material.name().endsWith("_BED"));
+                : !material.isLegacy() && Tag.BEDS.isTagged(material));
         if (!validMaterial) {
             throw new IllegalArgumentException("Missing or invalid respawn point material");
         }
-        String world = getBedWorld();
-        if (world == null || world.isBlank()) {
-            throw new IllegalArgumentException("Missing respawn point world");
+        if (!PointCoordinates.isWorldNameValid(getBedWorld())) {
+            throw new IllegalArgumentException("Invalid respawn point world");
         }
-        validateCoordinates(getBedCoords(), "block");
-        validateCoordinates(getBedSpawnCoords(), "spawn");
-    }
-
-    private static void validateCoordinates(String location, String field) {
-        String[] coordinates = location == null ? new String[0] : location.split(":", -1);
-        if (coordinates.length != 3) {
-            throw new IllegalArgumentException("Expected three " + field + " coordinates");
+        PointCoordinates block = PointCoordinates.decode(getBedCoords());
+        if (block == null || !block.fitsBlockAddress()) {
+            throw new IllegalArgumentException("Invalid block coordinates or rotation");
         }
-        for (String coordinate : coordinates) {
-            try {
-                if (!Double.isFinite(Double.parseDouble(coordinate))) {
-                    throw new IllegalArgumentException("Non-finite " + field + " coordinate");
-                }
-            } catch (NumberFormatException exception) {
-                throw new IllegalArgumentException("Invalid " + field + " coordinate", exception);
-            }
+        if (PointCoordinates.decode(getBedSpawnCoords()) == null) {
+            throw new IllegalArgumentException("Invalid spawn coordinates or rotation");
         }
     }
 
     private Location locationFromString(String locationString) {
-        World world = Bukkit.getWorld(bedWorld);
-        if (world == null) {
+        PointCoordinates coordinates = PointCoordinates.decode(locationString);
+        if (coordinates == null || !PointCoordinates.isWorldNameValid(bedWorld)) {
             return null;
         }
-
-        String[] coords = locationString.split(":");
-        return new Location(world, Double.parseDouble(coords[0]), Double.parseDouble(coords[1]),
-                Double.parseDouble(coords[2]));
-    }
-
-    private String formatCoord(String coordinate) {
-        return Integer.toString((int) Math.floor(Double.parseDouble(coordinate)));
+        World world = Bukkit.getWorld(bedWorld);
+        return world == null ? null : coordinates.in(world);
     }
 
     private static RespawnPointType resolveType(Block block) {

@@ -50,6 +50,7 @@ final class OwnershipTransactionChecks {
                 + plugin.getDataFolder().toPath().resolve("respawn-points.db"))) {
             var checks = new OwnershipTransactionChecks(plugin, db, world);
             checks.playerTransferRollsBackAndRetries();
+            checks.shareEligibilityChanges();
             checks.adminGrantRollsBackAndRetries();
             checks.removalRollsBackAndRetries(RegistrationQuotaProbe.placeBed(world, 24), "bed_blocks");
             checks.removalRollsBackAndRetries(RegistrationQuotaProbe.placeAnchor(world, 28), "respawn_anchors");
@@ -59,6 +60,8 @@ final class OwnershipTransactionChecks {
     }
 
     private void playerTransferRollsBackAndRetries() throws Exception {
+        plugin.getConfig().set("bed-sharing", true);
+        plugin.getConfig().set("exclusive-bed", true);
         Block bed = RegistrationQuotaProbe.placeBed(world, 16);
         String uuid = registerPhysical(bed);
         UUID source = UUID.randomUUID();
@@ -74,12 +77,12 @@ final class OwnershipTransactionChecks {
         ShareInvite superseded = invite(source, otherTarget, uuid, true);
         ShareInvite unaffected = invite(otherOwner, otherTarget, uuid, false);
         ShareInvite expired = createInvite(otherOwner, recipient, uuid, false, System.currentTimeMillis() - 1);
-        require(store.acceptShareInvite(accepted, otherTarget, "Sender").status() == OwnershipStatus.INVITE_UNAVAILABLE,
+        require(store.acceptShareInvite(accepted, otherTarget, "Sender", 53).status() == OwnershipStatus.INVITE_UNAVAILABLE,
                 "a different recipient cannot accept a saved invitation");
-        require(store.acceptShareInvite(expired, recipient, "Sender").status() == OwnershipStatus.INVITE_UNAVAILABLE,
+        require(store.acceptShareInvite(expired, recipient, "Sender", 53).status() == OwnershipStatus.INVITE_UNAVAILABLE,
                 "an expired invitation cannot change ownership");
-        ShareInvite staleSource = invite(UUID.randomUUID(), recipient, uuid, false);
-        require(store.acceptShareInvite(staleSource, recipient, "Sender").status() == OwnershipStatus.SOURCE_MISSING,
+        ShareInvite staleSource = invite(UUID.randomUUID(), recipient, uuid, true);
+        require(store.acceptShareInvite(staleSource, recipient, "Sender", 53).status() == OwnershipStatus.SOURCE_MISSING,
                 "store revalidates source ownership before adding recipient");
         Method accept = privateMethod(RespawnMenuHandler.class, "applyShareInvite", Player.class, ShareInvite.class);
         List<String> messages = new ArrayList<>();
@@ -99,7 +102,7 @@ final class OwnershipTransactionChecks {
                 require(store.readOwnedPoint(source, uuid).isPrimary(), "source primary was rolled back");
                 require(store.getShareInvite(accepted.inviteId()) != null, "accepted invite remains retryable");
                 require(store.getShareInvite(superseded.inviteId()) != null, "outgoing invite survives rollback");
-                require(store.consumePendingMessages(source).isEmpty(), "failed transfer sent no offline success notice");
+                require(store.readPendingMessages(source).isEmpty(), "failed transfer sent no offline success notice");
                 require(!auditContains(uuid), "failed transfer emitted no success audit entry");
             });
         }
@@ -114,9 +117,86 @@ final class OwnershipTransactionChecks {
         require(store.getShareInvite(accepted.inviteId()) == null, "accepted invitation is consumed");
         require(store.getShareInvite(superseded.inviteId()) == null, "former owner's other invitation is consumed");
         require(store.getShareInvite(unaffected.inviteId()) != null, "another owner's invitation remains valid");
-        require(store.consumePendingMessages(source).size() == 1, "committed transfer sends one offline notice");
+        require(store.readPendingMessages(source).size() == 1, "committed transfer sends one offline notice");
         require(auditContains(uuid), "committed transfer emitted a success audit entry");
         require(!(boolean) accept.invoke(null, receiver, accepted), "applied invitation cannot be replayed");
+    }
+
+    private void shareEligibilityChanges() throws Exception {
+        var config = plugin.getConfig();
+        int maxBeds = config.getInt("max-beds");
+        boolean linked = config.getBoolean("link-worlds");
+        Block sourceBed = RegistrationQuotaProbe.placeBed(world, 40);
+        Block otherBed = RegistrationQuotaProbe.placeBed(world, 44);
+        String pointId = registerPhysical(sourceBed);
+        String otherPointId = registerPhysical(otherBed);
+        UUID ownerId = UUID.randomUUID();
+        UUID recipientId = UUID.randomUUID();
+        seed(ownerId, sourceBed, pointId);
+        seed(recipientId, otherBed, otherPointId);
+        List<String> messages = new ArrayList<>();
+        Player owner = actor(ownerId, messages);
+        Player recipient = actor(recipientId, messages);
+        OfflinePlayer knownRecipient = knownOfflinePlayer(recipientId);
+        Method send = privateMethod(RespawnMenuHandler.class, "sendShareInvite",
+                Player.class, OfflinePlayer.class, String.class, boolean.class);
+        Method accept = privateMethod(RespawnMenuHandler.class, "applyShareInvite", Player.class, ShareInvite.class);
+
+        config.set("exclusive-bed", false);
+        ShareInvite request = invite(ownerId, recipientId, pointId, false);
+        ShareInvite expired = createInvite(ownerId, UUID.randomUUID(), pointId, false, System.currentTimeMillis() - 1);
+        require(!(boolean) accept.invoke(null, actor(expired.targetId(), messages), expired)
+                        && lastMessage(messages).contains("expired"), "expired requests are rejected at acceptance");
+        require(!(boolean) accept.invoke(null, owner, request), "another player cannot accept the invitation");
+        require(!store.deleteShareInvite(request.inviteId(), ownerId)
+                        && !store.deleteShareInvite(expired.inviteId(), expired.targetId()),
+                "another player or an expired invitation cannot decline a pending request");
+
+        config.set("bed-sharing", false);
+        require(!(boolean) send.invoke(null, owner, knownRecipient, pointId, false),
+                "an old recipient selection cannot send while sharing is disabled");
+        require(!(boolean) accept.invoke(null, recipient, request) && lastMessage(messages).contains("disabled"),
+                "sharing disabled after the invite was issued blocks acceptance");
+        config.set("bed-sharing", true);
+        config.set("exclusive-bed", true);
+        require(!(boolean) send.invoke(null, owner, knownRecipient, pointId, false),
+                "a stale copy selection cannot turn into a transfer");
+        require(!(boolean) accept.invoke(null, recipient, request) && lastMessage(messages).contains("settings"),
+                "an old share request cannot override the current transfer setting");
+
+        config.set("exclusive-bed", false);
+        require(!(boolean) send.invoke(null, owner, Bukkit.getOfflinePlayer(UUID.randomUUID()), pointId, false),
+                "a share target must be a known player");
+        config.set("max-beds", 1);
+        config.set("link-worlds", false);
+        require(!(boolean) accept.invoke(null, recipient, request)
+                        && lastMessage(messages).endsWith(plugin.message("max-beds-message", "")),
+                "an invitation cannot exceed the recipient's current quota in the point's world");
+        requireOwners(pointId, ownerId);
+        require(store.getShareInvite(request.inviteId()) != null, "a failed eligibility check preserves the request");
+        config.set("max-beds", Math.max(2, maxBeds));
+
+        String replacementId = UUID.randomUUID().toString();
+        execute("UPDATE bed_blocks SET bed_uuid = '" + replacementId + "' WHERE bed_uuid = '" + pointId + "'");
+        require(!(boolean) send.invoke(null, owner, knownRecipient, pointId, false)
+                        && lastMessage(messages).contains("no longer exists"), "sharing rejects the replacement block");
+        require(!(boolean) accept.invoke(null, recipient, request) && lastMessage(messages).contains("no longer exists"),
+                "acceptance rejects a replacement block even with spare quota");
+        requireOwners(pointId, ownerId);
+        execute("UPDATE bed_blocks SET bed_uuid = '" + pointId + "' WHERE bed_uuid = '" + replacementId + "'");
+        execute("ALTER TABLE bed_blocks RENAME TO bed_blocks_unavailable");
+        try {
+            require(!(boolean) accept.invoke(null, recipient, request) && lastMessage(messages).contains("cannot be verified"),
+                    "unverifiable identity is shown and the request remains pending");
+            requireOwners(pointId, ownerId);
+            require(store.getShareInvite(request.inviteId()) != null, "verification failure leaves the invite intact");
+        } finally {
+            execute("ALTER TABLE bed_blocks_unavailable RENAME TO bed_blocks");
+        }
+        require((boolean) accept.invoke(null, recipient, request), "an eligible fresh selection succeeds after recovery");
+        requireOwners(pointId, ownerId, recipientId);
+        config.set("max-beds", maxBeds);
+        config.set("link-worlds", linked);
     }
 
     private void adminGrantRollsBackAndRetries() throws Exception {
@@ -129,41 +209,58 @@ final class OwnershipTransactionChecks {
         ShareInvite fulfilled = invite(owner, target, uuid, true);
         ShareInvite other = invite(owner, otherTarget, uuid, true);
         OfflinePlayer ownerPlayer = Bukkit.getOfflinePlayer(owner);
-        OfflinePlayer targetPlayer = Bukkit.getOfflinePlayer(target);
+        OfflinePlayer targetPlayer = knownOfflinePlayer(target);
         List<String> messages = new ArrayList<>();
         Player admin = actor(UUID.randomUUID(), messages);
         Method grant = privateMethod(AdminBedsMenuHandler.class, "grantRespawnPointToPlayer",
-                Player.class, OfflinePlayer.class, OfflinePlayer.class, String.class);
+                Player.class, OfflinePlayer.class, OfflinePlayer.class, String.class, boolean.class);
         plugin.getConfig().set("exclusive-bed", true);
 
+        String replacement = UUID.randomUUID().toString();
+        execute("UPDATE respawn_anchors SET anchor_uuid = '" + replacement + "' WHERE anchor_uuid = '" + uuid + "'");
+        require(!(boolean) grant.invoke(null, admin, targetPlayer, ownerPlayer, uuid, true)
+                        && lastMessage(messages).contains("no longer exists"),
+                "a staff grant cannot transfer a replacement anchor");
+        requireOwners(uuid, owner);
+        execute("UPDATE respawn_anchors SET anchor_uuid = '" + uuid + "' WHERE anchor_uuid = '" + replacement + "'");
+
         withFailedWrite("DELETE ON pending_share_invites", () -> {
-            require(!(boolean) grant.invoke(null, admin, targetPlayer, ownerPlayer, uuid), "failed grant reports failure");
+            require(!(boolean) grant.invoke(null, admin, targetPlayer, ownerPlayer, uuid, true), "failed grant reports failure");
             requireOwners(uuid, owner);
             requireList(owner, uuid);
             requireList(target);
             require(store.getShareInvite(fulfilled.inviteId()) != null, "fulfilled invite survives failed grant");
             require(store.getShareInvite(other.inviteId()) != null, "other invite survives failed grant");
-            require(store.consumePendingMessages(target).isEmpty(), "failed grant sent no offline success notice");
+            require(store.readPendingMessages(target).isEmpty(), "failed grant sent no offline success notice");
             require(lastMessage(messages).startsWith(ChatColor.RED.toString()), "admin sees only failure");
             require(!auditContains(uuid), "failed grant emitted no success audit entry");
         });
 
-        require((boolean) grant.invoke(null, admin, targetPlayer, ownerPlayer, uuid), "admin transfer succeeds on retry");
+        require((boolean) grant.invoke(null, admin, targetPlayer, ownerPlayer, uuid, true), "admin transfer succeeds on retry");
         requireOwners(uuid, target);
         require(store.getShareInvite(fulfilled.inviteId()) == null, "grant consumes the fulfilled invitation");
         require(store.getShareInvite(other.inviteId()) == null, "grant consumes the former owner's remaining invitation");
-        require(store.consumePendingMessages(target).size() == 1, "committed grant sends one offline notice");
+        require(store.readPendingMessages(target).size() == 1, "committed grant sends one offline notice");
         require(auditContains(uuid), "committed grant emitted a success audit entry");
 
         plugin.getConfig().set("exclusive-bed", false);
         ShareInvite copied = invite(target, otherTarget, uuid, false);
         ShareInvite stillValid = invite(target, owner, uuid, false);
-        require((boolean) grant.invoke(null, admin, Bukkit.getOfflinePlayer(otherTarget), targetPlayer, uuid),
-                "nonexclusive grant copies instead of transferring");
+        require(!(boolean) grant.invoke(null, admin, Bukkit.getOfflinePlayer(otherTarget), targetPlayer, uuid, false),
+                "a random offline UUID is ineligible for a staff grant");
+        Block otherBed = RegistrationQuotaProbe.placeBed(world, 48);
+        seed(otherTarget, otherBed, registerPhysical(otherBed));
+        int maxBeds = plugin.getConfig().getInt("max-beds");
+        plugin.getConfig().set("max-beds", 1);
+        require(!(boolean) grant.invoke(null, admin, knownOfflinePlayer(otherTarget), targetPlayer, uuid, true),
+                "a stale staff transfer cannot commit after switching to copies");
+        require((boolean) grant.invoke(null, admin, knownOfflinePlayer(otherTarget), targetPlayer, uuid, false),
+                "a nonexclusive admin grant copies and intentionally bypasses a known offline recipient's full quota");
+        plugin.getConfig().set("max-beds", maxBeds);
         requireOwners(uuid, target, otherTarget);
         require(store.getShareInvite(copied.inviteId()) == null, "copy consumes fulfilled invitation");
         require(store.getShareInvite(stillValid.inviteId()) != null, "copy retains invitation for a different recipient");
-        require(store.acceptShareInvite(stillValid, owner, "Sender").status() == OwnershipStatus.COMMITTED,
+        require(store.acceptShareInvite(stillValid, owner, "Sender", 53).status() == OwnershipStatus.COMMITTED,
                 "nonexclusive share leaves the sender's point intact");
         requireOwners(uuid, target, otherTarget, owner);
     }
@@ -292,16 +389,33 @@ final class OwnershipTransactionChecks {
         return false;
     }
 
-    private static Player actor(UUID uuid, List<String> messages) {
+    private Player actor(UUID uuid, List<String> messages) {
+        var data = world.getPersistentDataContainer().getAdapterContext().newPersistentDataContainer();
         return (Player) Proxy.newProxyInstance(OwnershipTransactionChecks.class.getClassLoader(),
                 new Class<?>[] {Player.class}, (proxy, method, args) -> switch (method.getName()) {
                     case "getUniqueId" -> uuid;
                     case "getName" -> "OwnershipProbe";
                     case "getPlayer" -> proxy;
+                    case "getEffectivePermissions" -> Set.of();
+                    case "getPersistentDataContainer" -> data;
+                    case "hasPermission" -> RustBeds.ADMIN_PERMISSION.equals(args[0]);
                     case "sendMessage" -> {
                         messages.add(String.valueOf(args[0]));
                         yield null;
                     }
+                    default -> throw new UnsupportedOperationException(method.toString());
+                });
+    }
+
+    private OfflinePlayer knownOfflinePlayer(UUID id) {
+        var data = world.getPersistentDataContainer().getAdapterContext().newPersistentDataContainer();
+        return (OfflinePlayer) Proxy.newProxyInstance(OwnershipTransactionChecks.class.getClassLoader(),
+                new Class<?>[] {OfflinePlayer.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getUniqueId" -> id;
+                    case "getName" -> "KnownOfflineProbe";
+                    case "getPlayer" -> null;
+                    case "hasPlayedBefore" -> true;
+                    case "getPersistentDataContainer" -> data;
                     default -> throw new UnsupportedOperationException(method.toString());
                 });
     }

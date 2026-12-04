@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)]
     [string]$PaperJar,
+    [string]$MultiverseJar,
     [switch]$AcceptEula
 )
 
@@ -22,6 +23,9 @@ $plugins = Join-Path $run 'plugins'
 $rustBedsData = Join-Path $plugins 'RustBeds'
 New-Item -ItemType Directory -Path $rustBedsData | Out-Null
 Copy-Item -LiteralPath $plugin.FullName -Destination $plugins
+if ($MultiverseJar) {
+    Copy-Item -LiteralPath $MultiverseJar -Destination (Join-Path $plugins 'Multiverse-Core.jar')
+}
 foreach ($directory in @('cache', 'libraries', 'versions')) {
     $cached = Join-Path $paper.DirectoryName $directory
     if (Test-Path -LiteralPath $cached -PathType Container) {
@@ -35,6 +39,10 @@ version: 1
 main: me.happy.rustbeds.RegistrationQuotaProbe
 api-version: '26.3'
 depend: [RustBeds, floodgate]
+softdepend: [Multiverse-Core]
+commands:
+  rustbeds-probe-spawn:
+    description: Records a confirmed default respawn during the probe
 '@ | Set-Content -LiteralPath (Join-Path $run 'plugin.yml')
 $jarArguments = @('--create', '--file', (Join-Path $plugins 'RegistrationQuotaProbe.jar'),
     '-C', $run, 'plugin.yml', '-C', $testClasses, 'me/happy/rustbeds')
@@ -99,15 +107,33 @@ try {
     if (!$server.WaitForExit(60000)) { throw "Paper probe timed out. Logs are in $run." }
     if ($server.ExitCode -ne 0 -or
         !(Select-String -LiteralPath $stdout -Pattern 'REGISTRATION_QUOTA_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'REGISTRATION_INTERACTION_PROBE_PASSED' -Quiet) -or
         !(Select-String -LiteralPath $stdout -Pattern 'OWNERSHIP_TRANSACTION_PROBE_PASSED' -Quiet) -or
         !(Select-String -LiteralPath $stdout -Pattern 'SAVED_POINT_PERSISTENCE_PROBE_PASSED' -Quiet) -or
         !(Select-String -LiteralPath $stdout -Pattern 'LEGACY_IMPORT_PROBE_PASSED' -Quiet) -or
         !(Select-String -LiteralPath $stdout -Pattern 'CONFIG_MIGRATION_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'RUNTIME_CONFIG_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'UPDATE_CHECKER_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'DATABASE_BACKUP_PROBE_PASSED' -Quiet) -or
         !(Select-String -LiteralPath $stdout -Pattern 'INVENTORY_DRAG_PROBE_PASSED' -Quiet) -or
-        !(Select-String -LiteralPath $stdout -Pattern 'ADMIN_PERMISSION_PROBE_PASSED' -Quiet)) {
+        !(Select-String -LiteralPath $stdout -Pattern 'EXPLOSION_CLEANUP_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'OFFLINE_NOTICE_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'ADMIN_PERMISSION_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'BEDROCK_ADMIN_RENAME_DELIVERY_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'JAVA_MENU_CLICK_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'RESPAWN_SAFETY_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'RESPAWN_MENU_BUDGET_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'RESPAWN_PROTECTION_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'PENDING_SPAWN_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'RESPAWN_SESSION_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'BEDROCK_MANAGE_DEATH_DELIVERY_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'WORLD_POLICY_RESPAWN_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'LEGACY_BED_DESTINATION_PROBE_PASSED' -Quiet) -or
+        !(Select-String -LiteralPath $stdout -Pattern 'BEDROCK_POINT_SNAPSHOT_PROBE_PASSED' -Quiet) -or
+        ($MultiverseJar -and !(Select-String -LiteralPath $stdout -Pattern 'TELEPORT_COMPLETION_PROBE_PASSED' -Quiet))) {
         throw "Paper probe failed. Logs are in $run."
     }
-    Write-Output "All RustBeds Paper probes passed, including config migration. Logs are in $run."
+    Write-Output "All requested RustBeds Paper probes passed. Logs are in $run."
 } finally {
     if (!$server.HasExited) { Stop-Process -Id $server.Id }
     $server.Dispose()

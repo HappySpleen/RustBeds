@@ -55,6 +55,10 @@ public final class PluginKeys {
         return Holder.HAS_PROP;
     }
 
+    public static NamespacedKey respawnMenuInvulnerability() {
+        return Holder.RESPAWN_MENU_INVULNERABILITY;
+    }
+
     public static NamespacedKey isInvisible() {
         return Holder.IS_INVISIBLE;
     }
@@ -67,12 +71,24 @@ public final class PluginKeys {
         return Holder.ALLOW_FLY;
     }
 
+    public static NamespacedKey respawnMenuFlying() {
+        return Holder.RESPAWN_MENU_FLYING;
+    }
+
     public static NamespacedKey respawnMenuGravity() {
         return Holder.RESPAWN_MENU_GRAVITY;
     }
 
     public static NamespacedKey lastWalkSpeed() {
         return Holder.LAST_WALK_SPEED;
+    }
+
+    public static NamespacedKey respawnMenuOwnsDarkness() {
+        return Holder.RESPAWN_MENU_OWNS_DARKNESS;
+    }
+
+    public static NamespacedKey respawnMenuOwnsBlindness() {
+        return Holder.RESPAWN_MENU_OWNS_BLINDNESS;
     }
 
     private static final class Holder {
@@ -92,11 +108,19 @@ public final class PluginKeys {
                 new NamespacedKey(LEGACY_DATA_NAMESPACE, "rename-anvil-item");
         private static final NamespacedKey SPAWN_LOC = new NamespacedKey(LEGACY_DATA_NAMESPACE, "spawnloc");
         private static final NamespacedKey HAS_PROP = new NamespacedKey(LEGACY_DATA_NAMESPACE, "hasprop");
+        private static final NamespacedKey RESPAWN_MENU_INVULNERABILITY =
+                new NamespacedKey(LEGACY_DATA_NAMESPACE, "respawn-menu-invulnerability");
         private static final NamespacedKey IS_INVISIBLE = new NamespacedKey(LEGACY_DATA_NAMESPACE, "isinvisible");
         private static final NamespacedKey CAN_PICKUP_ITEMS = new NamespacedKey(LEGACY_DATA_NAMESPACE, "canpickupitems");
         private static final NamespacedKey ALLOW_FLY = new NamespacedKey(LEGACY_DATA_NAMESPACE, "allowfly");
+        private static final NamespacedKey RESPAWN_MENU_FLYING =
+                new NamespacedKey(LEGACY_DATA_NAMESPACE, "respawn-menu-flying");
         private static final NamespacedKey RESPAWN_MENU_GRAVITY =
                 new NamespacedKey(LEGACY_DATA_NAMESPACE, "respawn-menu-gravity");
         private static final NamespacedKey LAST_WALK_SPEED = new NamespacedKey(LEGACY_DATA_NAMESPACE, "lastwalkspeed");
+        private static final NamespacedKey RESPAWN_MENU_OWNS_DARKNESS =
+                new NamespacedKey(LEGACY_DATA_NAMESPACE, "respawn-menu-owns-darkness");
+        private static final NamespacedKey RESPAWN_MENU_OWNS_BLINDNESS =
+                new NamespacedKey(LEGACY_DATA_NAMESPACE, "respawn-menu-owns-blindness");
     }
 }

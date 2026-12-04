@@ -6,7 +6,6 @@ import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.utils.PlayerUtils;
 import org.bukkit.Location;
 import org.bukkit.block.Block;
-import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -38,31 +37,22 @@ public class PlayerSetSpawnListener implements Listener {
         }
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerSetAnchorSpawn(PlayerSetSpawnEvent event) {
-        if (event.getCause() != PlayerSetSpawnEvent.Cause.RESPAWN_ANCHOR
-                || !plugin.getConfig().getBoolean("respawn-anchors-enabled")) {
+        if (event.getCause() != PlayerSetSpawnEvent.Cause.RESPAWN_ANCHOR) {
             return;
         }
 
         Location location = event.getLocation();
-        if (location == null || location.getWorld() == null
-                || !plugin.isWorldEnabled(location.getWorld().getName())) {
+        Block anchor = RespawnAnchorListener.consumePendingAnchor(event.getPlayer(), location);
+        if (anchor == null || event.isCancelled() || !plugin.getConfig().getBoolean("respawn-anchors-enabled")
+                || !plugin.isWorldEnabled(anchor.getWorld().getName())) {
             return;
         }
 
+        // Suppress the vanilla spawn only after the exact interaction and final protection result are known.
         event.setNotifyPlayer(false);
         event.setCancelled(true);
-        registerRespawnAnchor(event.getPlayer(), location);
-    }
-
-    private void registerRespawnAnchor(Player player, Location respawnLocation) {
-        Location anchorLocation = RespawnAnchorListener.consumePendingAnchor(player, respawnLocation);
-        if (anchorLocation == null || anchorLocation.getWorld() == null) {
-            return;
-        }
-
-        Block anchor = anchorLocation.getWorld().getBlockAt(anchorLocation);
-        PlayerUtils.registerRespawnPoint(player, anchor, BedData.RespawnPointType.ANCHOR);
+        PlayerUtils.registerRespawnPoint(event.getPlayer(), anchor, BedData.RespawnPointType.ANCHOR);
     }
 }

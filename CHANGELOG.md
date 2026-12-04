@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.11.3] - 2026-12-04
+
+Requires **Paper 26.3** and **Java 25 or newer**.
+
+### Fixed
+
+- Failed Bedrock forms show a retry message for management, admin, and rename menus. Death-menu delivery failures recover at the default spawn, and late responses to failed forms are ignored.
+- Bedrock menus refresh point status, bed color, anchor charges, and available actions when opening details or returning to the parent screen. Replaced or unloaded points show without unverified textures or charges.
+- Respawn and staff teleports wait for the teleport result before recording success. A failed respawn teleport leaves the pending destination available for recovery and preserves the bed's cooldown.
+- Sky-spawn protection begins at respawn. Reopening or paging through the respawn menu keeps the original timeout, and cleanup restores the player's previous state.
+- Pending respawn destinations are validated during recovery so malformed saved data cannot interrupt joining.
+- Saved bed and anchor destinations require safe footing and standing clearance.
+- Queued offline notices wait for the current connection's login delay and are removed only after sending. Disconnecting early preserves them for the next login.
+- Java menus and rename prompts apply selections on the next server tick. Rapid clicks apply only the first pending selection, and closing or replacing the view discards that selection.
+- Share and transfer acceptance checks current settings, the invitation, the point's physical identity, and the recipient's quota. Staff grants and teleports revalidate their selected point and target.
+- Bed and anchor explosions clear the destroyed origin's registration even when collateral damage is cancelled. Only destroyed collateral points are cleared, and replacement beds and anchors receive fresh IDs.
+- Registration respects protected bed and anchor interactions, checks both bed halves, and matches anchor spawn events to the exact clicked block. New registry IDs and ownership are saved together.
+- Malformed saved points stay available for repair in storage and are skipped in menus. Valid SQLite and legacy points remain usable, and saved coordinates use the same validation as pending respawns and audit output.
+- Legacy player bed imports accept only known save classes and reject oversized or deeply nested data. Rejected data is logged and kept for repair and retry.
+- Database backups include committed SQLite WAL data and become visible only after verification. Scheduled backups run during server uptime and prune only after a verified replacement. A failed required pre-upgrade backup stops RustBeds before it opens the database for migration.
+- Config reloads validate settings and the selected language before applying them. Invalid values and malformed YAML leave the current configuration active and give the reload command a specific error.
+- Reloading settings starts a fresh Modrinth check when enabled. Pending responses from earlier settings cannot publish update notices after a reload or shutdown.
+- Explicit `rustbeds.admin` settings take precedence over legacy admin grants. Operators still have admin access by default, and explicit `multiplebedspawn.admin` grants still work when the current node is unset.
+- World filters apply to linked saved points, including stale menu selections and timeout primary beds, while preserving ownership. Bedrock deaths with old vanilla beds use the server or world manager's ground destination and check that world before sky positioning. Admin teleports that bypass a disabled world are identified in the audit log.
+
+### Changed
+
+- Development prereleases use commit-specific tags and verify the uploaded JAR and optional Bedrock details pack against the build before publishing.
+- The Multiverse teleport provider uses the Multiverse-Core 5 API. It requires Multiverse-Core 5.8.2 or a compatible 5.x version.
+- The README lists the Paper and Java requirements and explains how to preserve legacy saved beds during the Paper 26.3 upgrade. Stable releases verify those requirements against the build and packaged plugin descriptor.
+
 ## [1.11.2] - 2026-12-03
 
 Requires **Paper 26.3** and **Java 25 or newer**.

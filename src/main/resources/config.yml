@@ -2,9 +2,9 @@
 # The plugin updates this when new config defaults or migrations are introduced.
 config-version: 11
 
-# Language file to load from src/main/resources/languages.
-# Defaults to enUS when omitted. Specify a bundled language code.
-# Current bundled options include: enUS, deDE, esES, frFR, ptBR, ruRU, svSE, zhCH.
+# Bundled language code. Defaults to enUS when omitted.
+# Options: enUS, deDE, esES, frFR, ptBR, ruRU, svSE, zhCH.
+# Translations are partial. Missing or blank entries use the bundled enUS text.
 lang: "enUS"
 
 # Modrinth update checker.
@@ -59,8 +59,8 @@ audit-log:
   # If true, readable audit entries end with a divider line.
   # JSON and logfmt formats stay single-line for ingestion.
   divider: true
-  # Number of days to keep audit log files.
-  # 1 day is the minimum.
+  # Number of days to keep audit log files based on when they were last modified.
+  # Checks run on startup, reload, and hourly while logging is enabled. The minimum is 1 day.
   retention-days: 30
 
 # Backup settings for config.yml and the SQLite respawn point database.

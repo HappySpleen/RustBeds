@@ -11,6 +11,7 @@ import org.yaml.snakeyaml.representer.Representer;
 
 import java.io.IOException;
 import java.math.BigInteger;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -40,6 +41,19 @@ final class RuntimeConfigValidation {
         } catch (YAMLException exception) {
             throw new IOException("Invalid YAML in " + file + ". See the server log for details", exception);
         }
+    }
+
+    static Map<String, String> readLanguage(String content, String file) throws IOException {
+        Map<String, String> messages = new HashMap<>();
+        for (var entry : readMapping(content, file).entrySet()) {
+            if (!(entry.getKey() instanceof String key) || !(entry.getValue() instanceof String value)) {
+                throw new IOException(file + " must contain text message entries");
+            }
+            if (!value.isBlank()) {
+                messages.put(key, value);
+            }
+        }
+        return messages;
     }
 
     static void validateTypes(Map<?, ?> supplied, ConfigurationSection template) throws IOException {

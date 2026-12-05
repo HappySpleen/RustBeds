@@ -122,7 +122,7 @@ final class LegacyYaml {
         return text;
     }
 
-    private static boolean hasMarker(Connection db, String marker) throws SQLException {
+    static boolean hasMarker(Connection db, String marker) throws SQLException {
         try (var statement = db.prepareStatement("SELECT 1 FROM meta WHERE key = ?")) {
             statement.setString(1, marker);
             try (var rows = statement.executeQuery()) {
@@ -131,7 +131,7 @@ final class LegacyYaml {
         }
     }
 
-    private static void writeMarker(Connection db, String marker) throws SQLException {
+    static void writeMarker(Connection db, String marker) throws SQLException {
         try (var statement = db.prepareStatement("INSERT INTO meta (key, value) VALUES (?, '1')")) {
             statement.setString(1, marker);
             if (statement.executeUpdate() != 1) {

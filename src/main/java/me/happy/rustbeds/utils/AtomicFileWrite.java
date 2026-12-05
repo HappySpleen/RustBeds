@@ -13,8 +13,12 @@ public final class AtomicFileWrite {
     }
 
     public static void replace(Path target, Prepare prepare) throws IOException {
+        replace(target, "." + target.toAbsolutePath().getFileName() + "-", prepare);
+    }
+
+    static void replace(Path target, String stagePrefix, Prepare prepare) throws IOException {
         Path destination = target.toAbsolutePath();
-        Path staged = Files.createTempFile(destination.getParent(), "." + destination.getFileName() + "-", ".tmp");
+        Path staged = Files.createTempFile(destination.getParent(), stagePrefix, ".tmp");
         try {
             prepare.write(staged);
             Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

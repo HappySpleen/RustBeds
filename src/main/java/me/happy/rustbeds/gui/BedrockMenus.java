@@ -63,6 +63,21 @@ public final class BedrockMenus {
         return forms.forget(playerId);
     }
 
+    public boolean isCurrentResponse(Player player, Object menu) {
+        return forms.responses.get(player.getUniqueId()) == menu;
+    }
+
+    public BooleanSupplier captureView(Player player) {
+        UUID playerId = player.getUniqueId();
+        var form = forms.openForms.get(playerId);
+        var response = forms.responses.get(playerId);
+        return () -> forms.openForms.get(playerId) == form && forms.responses.get(playerId) == response;
+    }
+
+    public void discardResponse(UUID playerId) {
+        forms.responses.remove(playerId);
+    }
+
     public enum Delivery {
         UNSUPPORTED, SENT, FAILED
     }
@@ -92,6 +107,7 @@ public final class BedrockMenus {
 
         private final RustBeds plugin;
         private final Map<UUID, OpenForm> openForms = new HashMap<>();
+        private final Map<UUID, Object> responses = new HashMap<>();
         private final Set<String> failedProviders = new HashSet<>();
 
         private Forms(RustBeds plugin) {
@@ -148,8 +164,11 @@ public final class BedrockMenus {
                                 image));
                         continue;
                     }
+                    if (point.maxCharges() > 0) {
+                        name += "\n" + RespawnPointMenuLore.anchorChargesLine(plugin, point);
+                    }
                     if (preview) {
-                        buttons.add(new Button(name + buttonSubtitle(lore, false), image,
+                        buttons.add(Button.choice(name + buttonSubtitle(lore, false), image,
                                 () -> openPointView.accept(true)));
                         continue;
                     }
@@ -164,7 +183,7 @@ public final class BedrockMenus {
                 }
 
                 int selectedSlot = slot;
-                buttons.add(new Button(name + buttonSubtitle(lore, respawnList && savedPoint), image,
+                buttons.add(Button.choice(name + buttonSubtitle(lore, respawnList && savedPoint), image,
                         () -> onSelect.accept(selectedSlot)));
             }
 
@@ -173,7 +192,7 @@ public final class BedrockMenus {
                         canRespond, () -> openPointView.accept(false));
             }
             if (hasSavedPoints) {
-                buttons.add(new Button(detailsTitle, () -> openPointView.accept(true)));
+                buttons.add(Button.choice(detailsTitle, null, () -> openPointView.accept(true)));
             }
             return showChoices(player, client, menu, title, String.join("\n\n", information), buttons, canRespond, onClose);
         }
@@ -200,9 +219,9 @@ public final class BedrockMenus {
                 String title, String content, List<Button> buttons, BooleanSupplier canRespond, Runnable onClose) {
             OpenForm pending = new OpenForm(menu, client, canRespond);
             return show(player.getUniqueId(), pending, () -> client.sendChoices(title, content, buttons, button -> {
-                Runnable action = button >= 0 && button < buttons.size() ? buttons.get(button).action() : onClose;
-                complete(player, pending, action);
-            }, () -> complete(player, pending, onClose)));
+                boolean selected = button >= 0 && button < buttons.size();
+                complete(player, pending, selected, selected ? buttons.get(button).action() : onClose);
+            }, () -> complete(player, pending, false, onClose)));
         }
 
         private Delivery rename(Player player, String title, String label, String currentName, Object prompt,
@@ -216,11 +235,14 @@ public final class BedrockMenus {
 
             OpenForm pending = new OpenForm(prompt, client, () -> true);
             return show(player.getUniqueId(), pending, () -> client.sendRename(title, label, currentName,
-                    name -> complete(player, pending, () -> onSubmit.accept(name)),
-                    () -> complete(player, pending, onClose)));
+                    name -> complete(player, pending, false, () -> onSubmit.accept(name)),
+                    () -> complete(player, pending, false, onClose)));
         }
 
         private void close(UUID playerId, Object menu) {
+            if (responses.get(playerId) == menu) {
+                responses.remove(playerId);
+            }
             OpenForm pending = openForms.get(playerId);
             if (pending != null && pending.menu() == menu) {
                 closePrevious(playerId);
@@ -228,10 +250,12 @@ public final class BedrockMenus {
         }
 
         private boolean forget(UUID playerId) {
+            responses.remove(playerId);
             return openForms.remove(playerId) != null;
         }
 
         private void closePrevious(UUID playerId) {
+            responses.remove(playerId);
             OpenForm previous = openForms.remove(playerId);
             if (previous != null) {
                 previous.client().closeForm();
@@ -255,16 +279,20 @@ public final class BedrockMenus {
             }
         }
 
-        private void complete(Player player, OpenForm pending, Runnable action) {
+        private void complete(Player player, OpenForm pending, boolean selected, Runnable action) {
             if (!plugin.isEnabled()) {
                 return;
             }
 
             Bukkit.getScheduler().runTask(plugin, () -> {
                 UUID playerId = player.getUniqueId();
-                if (openForms.get(playerId) == pending && player.isOnline()) {
+                if (openForms.get(playerId) == pending && player.isConnected()) {
                     openForms.remove(playerId);
                     if (pending.canRespond().getAsBoolean()) {
+                        if (selected && (pending.menu() instanceof AdminBedsMenuHolder
+                                || pending.menu() instanceof RespawnMenuHolder)) {
+                            responses.put(playerId, pending.menu());
+                        }
                         action.run();
                     }
                 }

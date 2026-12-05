@@ -1,12 +1,18 @@
 package me.happy.rustbeds;
 
+import me.happy.rustbeds.listeners.BedDestroyedListener;
 import me.happy.rustbeds.listeners.PlayerJoinListener;
+import me.happy.rustbeds.models.BedData;
+import me.happy.rustbeds.models.PlayerBedsData;
+import me.happy.rustbeds.utils.BedsUtils;
 import me.happy.rustbeds.utils.PlayerBedStore;
 import me.happy.rustbeds.utils.PlayerBedStore.PendingMessage;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
+import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -16,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static me.happy.rustbeds.RegistrationQuotaProbe.require;
 
@@ -86,6 +93,7 @@ final class OfflineNoticeChecks {
         plugin.getConfig().set(DELAY, 0L);
         checkDisconnectDuringSend();
         checkFailedAcknowledgment();
+        checkMixedDestructionNotices();
         plugin.getConfig().set(DELAY, originalDelay);
         probe.getLogger().info("OFFLINE_NOTICE_PROBE_PASSED");
         finish.accept(null);
@@ -140,6 +148,71 @@ final class OfflineNoticeChecks {
         require(!store.readPendingMessages(quickQuit.id).isEmpty(), "another player's queue is preserved");
     }
 
+    private void checkMixedDestructionNotices() throws Exception {
+        var online = new Client(UUID.randomUUID());
+        var offline = new Client(UUID.randomUUID());
+        var block = RegistrationQuotaProbe.placeBed(world, 384);
+        String uuid = UUID.randomUUID().toString();
+        plugin.getBedBlockStore().bind(world.key(), block.getX(), block.getY(), block.getZ(), uuid);
+        String coords = block.getX() + ":" + block.getY() + ":" + block.getZ();
+        for (var owner : List.of(online, offline)) {
+            var points = new PlayerBedsData();
+            points.getPlayerBedData().put(uuid, new BedData(BedData.RespawnPointType.BED, null, Material.RED_BED,
+                    coords, coords, world.getName(), 0L, true));
+            require(store.savePlayerBeds(owner.id, points), "mixed destruction owner saved");
+        }
+        enqueue(online.id, "Earlier notice");
+        List<PendingMessage> earlier = store.readPendingMessages(online.id);
+        var constructor = BedDestroyedListener.class.getDeclaredConstructor(RustBeds.class, Function.class);
+        constructor.setAccessible(true);
+        Player active = online.player();
+        Function<UUID, Player> lookup = owner -> owner.equals(online.id) ? active : null;
+        var destruction = constructor.newInstance(plugin, lookup);
+        var database = plugin.getDataFolder().toPath().resolve("respawn-points.db");
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + database); var statement = db.createStatement()) {
+            statement.executeUpdate("CREATE TRIGGER fail_offline_notice BEFORE INSERT ON pending_messages "
+                    + "WHEN NEW.player_uuid = '" + offline.id + "' BEGIN SELECT RAISE(ABORT, 'offline insert failed'); END");
+            try {
+                destruction.onBlockBreak(new BlockBreakEvent(block, active));
+                block.setType(Material.AIR, false);
+                require(online.messages.isEmpty() && store.readPendingMessages(online.id).equals(earlier)
+                                && store.readPendingMessages(offline.id).isEmpty(),
+                        "a failed offline enqueue rolls back queued notices and suppresses immediate feedback");
+                require(store.getOwners(uuid).size() == 2, "both owners survive the failed queue write");
+            } finally {
+                statement.executeUpdate("DROP TRIGGER fail_offline_notice");
+            }
+        }
+
+        online.onSend = message -> {
+            try (var outside = DriverManager.getConnection("jdbc:sqlite:" + database);
+                 var statement = outside.prepareStatement("SELECT 1 FROM player_beds WHERE bed_uuid = ?")) {
+                statement.setString(1, uuid);
+                try (var rows = statement.executeQuery()) {
+                    require(!rows.next(), "active feedback observes committed ownership removal on another connection");
+                }
+            } catch (java.sql.SQLException exception) {
+                throw new AssertionError(exception);
+            }
+            require(store.readPendingMessages(offline.id).size() == 1, "offline notice committed before active feedback");
+        };
+        destruction.retryDestroyedPoints();
+        require(online.messages.size() == 1 && online.messages.getFirst().contains("X: " + block.getX()),
+                "active owner gets the localized location message after commit");
+        require(BedsUtils.readRespawnPointUuid(block, false) == null && store.getOwners(uuid).isEmpty(),
+                "destruction retry removes the binding and both owners");
+        require(store.readPendingMessages(online.id).equals(earlier), "immediate send acknowledges only its own ID");
+        List<PendingMessage> pending = store.readPendingMessages(offline.id);
+        require(pending.size() == 1 && pending.getFirst().message().equals(online.messages.getFirst()),
+                "the offline co-owner has a matching durable notice");
+        destruction.retryDestroyedPoints();
+        require(store.readPendingMessages(offline.id).equals(pending) && online.messages.size() == 1,
+                "repeated cleanup does not duplicate delivery");
+        offline.join();
+        require(offline.messages.equals(online.messages) && store.readPendingMessages(offline.id).isEmpty(),
+                "the offline destruction notice uses the existing join acknowledgement path");
+    }
+
     private void enqueue(UUID id, String message) {
         require(store.queuePendingMessage(id, message), "queued " + message);
     }
@@ -171,8 +244,12 @@ final class OfflineNoticeChecks {
         }
 
         private void join() {
+            listener.onPlayerJoinEvent(new PlayerJoinEvent(player(), (Component) null));
+        }
+
+        private Player player() {
             var data = world.getPersistentDataContainer().getAdapterContext().newPersistentDataContainer();
-            var player = (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
+            return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
                     (ignored, method, args) -> switch (method.getName()) {
                         case "getUniqueId" -> id;
                         case "getPersistentDataContainer" -> data;
@@ -186,7 +263,6 @@ final class OfflineNoticeChecks {
                         }
                         default -> throw new UnsupportedOperationException(method.getName());
                     });
-            listener.onPlayerJoinEvent(new PlayerJoinEvent(player, (Component) null));
         }
     }
 }

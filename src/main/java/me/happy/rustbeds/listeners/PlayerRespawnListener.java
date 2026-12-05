@@ -35,6 +35,7 @@ public class PlayerRespawnListener implements Listener {
     public void onPlayerDeath(PlayerDeathEvent event) {
         Player player = event.getEntity();
         AuditLog.logPlayerDeath(player, player.getLocation());
+        discardRespawnSession(player);
     }
 
     @EventHandler(priority = EventPriority.LOWEST)

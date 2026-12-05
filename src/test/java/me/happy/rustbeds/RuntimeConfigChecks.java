@@ -2,12 +2,16 @@ package me.happy.rustbeds;
 
 import io.papermc.paper.command.brigadier.CommandSourceStack;
 import me.happy.rustbeds.commands.RespawnMenuCommand;
+import me.happy.rustbeds.utils.LegacyImportChecks;
 import org.bukkit.ChatColor;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 
+import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -38,8 +42,10 @@ final class RuntimeConfigChecks {
         byte[] savedConfig = Files.readAllBytes(checks.config);
         String liveConfig = plugin.getConfig().saveToString();
         try {
+            LegacyImportChecks.settingsReloadDiscovery(plugin, allowedWorld);
             checks.invalidReloadKeepsWorldPolicy();
             checks.bundledLanguagesLoad();
+            checks.languageEntryValidation();
         } finally {
             try {
                 Files.writeString(checks.config, liveConfig);
@@ -57,6 +63,7 @@ final class RuntimeConfigChecks {
         require(plugin.isWorldEnabled(allowedWorld) && !plugin.isWorldEnabled(blockedWorld)
                         && "Betten".equals(plugin.getMessages("menu-title")),
                 "restrictive world config and German language are active");
+        checkLanguageFallback();
 
         assertRejected("allowlist: [\n", "line", previous);
         assertRejected("allowlist: []\nallowlist: []\n", "duplicate key", previous);
@@ -68,6 +75,7 @@ final class RuntimeConfigChecks {
         assertRejected("max-beds: 54\n", "between 0 and 53", previous);
         assertRejected("bed-cooldown: 2147483648\n", "bed-cooldown", previous);
         assertRejected("teleport-provider: unsupported\n", "teleport-provider", previous);
+        assertRejected("lang: en-US\n", "must be a bundled language code", previous);
         assertRejected("lang: zzZZ\nallowlist: []\ndenylist: []\n", "unavailable language zzZZ", previous);
 
         Files.delete(config);
@@ -95,8 +103,27 @@ final class RuntimeConfigChecks {
 
     private void requireUnchanged(FileConfiguration previous) {
         require(plugin.getConfig() == previous && plugin.isWorldEnabled(allowedWorld)
-                        && !plugin.isWorldEnabled(blockedWorld) && "Betten".equals(plugin.getMessages("menu-title")),
-                "failed reload preserved the active world policy and language");
+                        && !plugin.isWorldEnabled(blockedWorld)
+                        && "Betten".equals(plugin.getMessages("menu-title"))
+                        && "Admin spawns".equals(plugin.getMessages("admin-beds-title")),
+                "failed reload preserved the active world policy, selected language and English defaults");
+    }
+
+    private void checkLanguageFallback() {
+        require("Bett {1}".equals(plugin.getMessages("default-bed-name"))
+                        && "Bett 7".equals(plugin.message("default-bed-name", "Bed {1}").replace("{1}", "7")),
+                "selected translation keeps its placeholder for the caller");
+        require("Share point".equals(plugin.message("bed-action-share", "Share bed")),
+                "missing player label uses canonical English before the caller's fallback");
+        require("Alex's points 2/3".equals(plugin.message("admin-beds-owner-page", "caller fallback")
+                        .replace("{1}", "Alex").replace("{2}", "2").replace("{3}", "3")),
+                "missing staff label keeps all English placeholders for the caller");
+        require("Respawn point details".equals(plugin.message("beds-point-details", "caller fallback")),
+                "missing Bedrock details title uses canonical English");
+        require(plugin.getMessages("probe-unknown-key") == null
+                        && (ChatColor.GREEN + "Fallback {1}").equals(
+                                plugin.message("probe-unknown-key", "&aFallback {1}")),
+                "unknown key uses the caller's fallback with color codes translated and placeholders intact");
     }
 
     private void bundledLanguagesLoad() throws Exception {
@@ -105,6 +132,40 @@ final class RuntimeConfigChecks {
             writePolicy(entry.getKey(), List.of(allowedWorld), List.of(blockedWorld));
             plugin.reloadPluginSettings();
             require(entry.getValue().equals(plugin.getMessages("menu-title")), "loaded bundled " + entry.getKey());
+            require("Admin spawns".equals(plugin.getMessages("admin-beds-title")),
+                    "resolved English staff title with " + entry.getKey());
+        }
+    }
+
+    private void languageEntryValidation() throws ReflectiveOperationException {
+        // Paper loads this probe in a separate plugin class loader.
+        var validation = plugin.getClass().getClassLoader().loadClass("me.happy.rustbeds.RuntimeConfigValidation");
+        var readLanguage = validation.getDeclaredMethod("readLanguage", String.class, String.class);
+        readLanguage.setAccessible(true);
+        String resource = "languages/probe.yml";
+        var messages = readLanguage.invoke(null, """
+                default-bed-name: "&aBett {1}"
+                admin-beds-title: "  "
+                """, resource);
+        require(Map.of("default-bed-name", "&aBett {1}").equals(messages),
+                "language parsing preserves text and skips blank entries so English can supply them");
+        assertMalformedLanguage(readLanguage, resource, "menu-title: 37\n", "text message entries");
+        assertMalformedLanguage(readLanguage, resource, "menu-title: null\n", "text message entries");
+        assertMalformedLanguage(readLanguage, resource, "menu-title: [Betten]\n", "text message entries");
+        assertMalformedLanguage(readLanguage, resource, "37: 'Betten'\n", "text message entries");
+        assertMalformedLanguage(readLanguage, resource, "menu-title: 'Betten'\nmenu-title: 'Beds'\n", "duplicate key");
+        assertMalformedLanguage(readLanguage, resource, "menu-title: [\n", "Invalid YAML");
+    }
+
+    private static void assertMalformedLanguage(Method readLanguage, String resource, String content, String diagnostic)
+            throws IllegalAccessException {
+        try {
+            readLanguage.invoke(null, content, resource);
+            throw new AssertionError("Accepted malformed language text " + content);
+        } catch (InvocationTargetException invocation) {
+            require(invocation.getCause() instanceof IOException exception
+                            && exception.getMessage().contains(resource) && exception.getMessage().contains(diagnostic),
+                    "malformed language text reports " + resource + " and " + diagnostic);
         }
     }
 

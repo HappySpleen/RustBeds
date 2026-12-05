@@ -14,6 +14,8 @@ import me.happy.rustbeds.listeners.BedMenuInputListener;
 import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.PlayerBedsData;
 import me.happy.rustbeds.utils.PluginKeys;
+import me.happy.rustbeds.utils.PlayerUtils;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
@@ -41,8 +43,11 @@ import testsupport.floodgate.FormProbeProvider.SendFailure;
 import static me.happy.rustbeds.RegistrationQuotaProbe.require;
 
 final class AdminPermissionChecks {
+    private static final int COLD_STAFF_X = 8197;
     private final JavaPlugin probe;
     private final RustBeds plugin;
+    private final World world;
+    private final String coldPointId = UUID.randomUUID().toString();
     private final AdminBedsMenuHandler adminListener;
     private final BedMenuInputListener renameListener;
     private final FormProbeProvider formProvider;
@@ -59,6 +64,7 @@ final class AdminPermissionChecks {
     private AdminPermissionChecks(JavaPlugin probe, RustBeds plugin, World world) {
         this.probe = probe;
         this.plugin = plugin;
+        this.world = world;
         adminListener = new AdminBedsMenuHandler(plugin);
         renameListener = new BedMenuInputListener(plugin);
         formProvider = (FormProbeProvider) Bukkit.getPluginManager().getPlugin("floodgate");
@@ -69,7 +75,12 @@ final class AdminPermissionChecks {
         var points = new PlayerBedsData();
         points.getPlayerBedData().put(pointId, new BedData(BedData.RespawnPointType.BED, "Original",
                 Material.RED_BED, "36:100:0", "36:101:0", world.getName(), 0L, true));
+        var cold = RegistrationQuotaProbe.placeBed(world, COLD_STAFF_X);
+        plugin.getBedBlockStore().bind(world.key(), cold.getX(), cold.getY(), cold.getZ(), coldPointId);
+        points.getPlayerBedData().put(coldPointId, new BedData(BedData.RespawnPointType.BED, "Cold staff bed",
+                Material.RED_BED, COLD_STAFF_X + ":100:0", COLD_STAFF_X + ":101:0", world.getName(), 0L, false));
         require(plugin.getPlayerBedStore().savePlayerBeds(owner, points), "admin permission fixture saved");
+        world.unloadChunkRequest(COLD_STAFF_X >> 4, 0);
         plugin.getConfig().set("exclusive-bed", false);
     }
 
@@ -77,6 +88,7 @@ final class AdminPermissionChecks {
         var checks = new AdminPermissionChecks(probe, plugin, world);
         var steps = new ArrayDeque<Step>(List.of(
                 () -> AdminPermissionPolicyChecks.run(plugin),
+                checks::javaOwnerCountPages,
                 checks::javaMenus,
                 checks::javaRevokeTeleport,
                 checks::javaOpenGrant,
@@ -116,7 +128,13 @@ final class AdminPermissionChecks {
         steps.add(checks::dismissAdminMenu);
         steps.add(checks::dismissRenameForm);
         steps.add(checks::verifyDismissedRename);
-        checks.runStep(steps, finish);
+        checks.runStep(steps, failure -> {
+            if (failure != null) {
+                finish.accept(failure);
+                return;
+            }
+            Bukkit.getScheduler().runTaskLater(probe, () -> checks.checkColdStaffActions(finish), 220L);
+        });
     }
 
     private void runStep(ArrayDeque<Step> steps, Consumer<Throwable> finish) {
@@ -131,6 +149,88 @@ final class AdminPermissionChecks {
         } catch (Exception | AssertionError failure) {
             finish.accept(failure);
         }
+    }
+
+    private void javaOwnerCountPages() throws Exception {
+        var store = plugin.getPlayerBedStore();
+        String point = "a" + UUID.randomUUID().toString().substring(1);
+        String extra = UUID.randomUUID().toString();
+        var roster = new ArrayList<UUID>();
+        for (int index = 1; index <= 90; index++) {
+            UUID playerId = new UUID(0L, index);
+            roster.add(playerId);
+            var saved = new PlayerBedsData();
+            saved.getPlayerBedData().put(point,
+                    RespawnMenuBudgetChecks.anchorData(world, "Owner budget", 408, index != 1));
+            if (index == 1) {
+                saved.getPlayerBedData().put(extra,
+                        RespawnMenuBudgetChecks.anchorData(world, "Owner budget extra", 1_000_008, true));
+            }
+            require(store.savePlayerBeds(playerId, saved), "saved owner roster " + index);
+        }
+        javaAdmin.permission = RustBeds.ADMIN_PERMISSION;
+        try (var owned = new RespawnMenuBudgetChecks.ReadCounter(store);
+                var registry = new RespawnMenuBudgetChecks.ReadCounter(plugin.getRespawnAnchorStore())) {
+            try (var malformed = owned.connection.prepareStatement("""
+                    INSERT INTO player_beds
+                        (player_uuid, bed_uuid, respawn_point_type, bed_material, bed_coords, bed_spawn_coords, bed_world)
+                    SELECT player_uuid, ?, respawn_point_type, bed_material, ?, bed_spawn_coords, bed_world
+                    FROM player_beds WHERE player_uuid = ? AND bed_uuid = ?
+                    """)) {
+                malformed.setString(1, point.toUpperCase(java.util.Locale.ROOT));
+                malformed.setString(2, "408:100:8");
+                malformed.setString(3, roster.getFirst().toString());
+                malformed.setString(4, point);
+                require(malformed.executeUpdate() == 1, "inserted case-duplicate saved UUID");
+                malformed.setString(1, UUID.randomUUID().toString());
+                malformed.setString(2, "malformed");
+                require(malformed.executeUpdate() == 1, "inserted invalid saved coordinates");
+            }
+            AdminBedsMenuHandler.openOwnerMenu(javaAdmin.player, 0);
+            var first = javaAdmin.view.getTopInventory();
+            require(owned.count == 2 && owned.writes == 0 && registry.count == 0,
+                    "owner roster read one discovery and one count query without writes or registry reads");
+            requireOwnerRow(first, 0, roster.getFirst(), 1);
+            requireOwnerRow(first, 44, roster.get(44), 1);
+            int currentReads = owned.count;
+            owned.count = 0;
+            require(store.getPlayersWithBeds().containsAll(roster), "discovered the complete owner fixture");
+            for (UUID id : roster.subList(0, 45)) {
+                var snapshot = PlayerUtils.loadPlayerBedsData(Bukkit.getOfflinePlayer(id));
+                require(snapshot != null && snapshot.getPlayerBedData().size() == 1,
+                        "batched counts matched the prior snapshot count for " + id);
+            }
+            plugin.getLogger().info("ADMIN_OWNER_ROSTER_BUDGET=90 fixture owners, 45 visible, "
+                    + owned.count + " -> " + currentReads + " SQLite reads, 0 registry reads");
+
+            owned.count = owned.writes = 0;
+            AdminBedsMenuHandler.openOwnerMenu(javaAdmin.player, 1);
+            require(owned.count == 2 && owned.writes == 0 && registry.count == 0,
+                    "the next owner page used the same two-read budget");
+            requireOwnerRow(javaAdmin.view.getTopInventory(), 0, roster.get(45), 1);
+            requireOwnerRow(javaAdmin.view.getTopInventory(), 44, roster.getLast(), 1);
+            require(!world.isChunkLoaded(1_000_008 >> 4, 0), "counting a cold saved point did not load terrain");
+        } finally {
+            try (var reads = new RespawnMenuBudgetChecks.ReadCounter(store);
+                    var delete = reads.connection.prepareStatement("DELETE FROM player_beds WHERE player_uuid = ?")) {
+                for (UUID id : roster) {
+                    delete.setString(1, id.toString());
+                    delete.addBatch();
+                }
+                delete.executeBatch();
+            }
+        }
+    }
+
+    private void requireOwnerRow(Inventory inventory, int slot, UUID owner, int count) {
+        var meta = inventory.getItem(slot).getItemMeta();
+        String countLine = plugin.message("admin-beds-owner-count", "Beds saved: {1}")
+                .replace("{1}", Integer.toString(count));
+        require(owner.toString().equals(meta.getPersistentDataContainer().get(PluginKeys.adminOwner(),
+                        PersistentDataType.STRING))
+                        && meta.lore().stream().map(PlainTextComponentSerializer.plainText()::serialize)
+                                .anyMatch(countLine::equals),
+                "owner row " + slot + " preserved identity and displayed the valid saved count");
     }
 
     private void javaMenus() throws Exception {
@@ -450,6 +550,55 @@ final class AdminPermissionChecks {
                 "dismissing rename clears the prompt and returns to its parent menu");
         require(bedrockAdmin.messages.equals(List.of("Renaming cancelled.")), "rename dismissal shows cancellation");
         probe.getLogger().info("BEDROCK_ADMIN_RENAME_DELIVERY_PROBE_PASSED");
+    }
+
+    private void checkColdStaffActions(Consumer<Throwable> finish) {
+        try {
+            require(!world.isChunkLoaded(COLD_STAFF_X >> 4, 0), "existing staff chunk cooled before the test");
+
+            javaAdmin.permission = RustBeds.ADMIN_PERMISSION;
+            AdminBedsMenuHandler.openActionMenu(javaAdmin.player, owner, 0, coldPointId);
+            var inventory = javaAdmin.view.getTopInventory();
+            require(inventory.getItem(10).getType() == Material.NAME_TAG
+                            && inventory.getItem(12).getType() == Material.ENDER_PEARL
+                            && inventory.getItem(13).getType() == Material.BARRIER
+                            && inventory.getItem(14).getType() == Material.PLAYER_HEAD
+                            && inventory.getItem(15).getType() == Material.CHEST
+                            && inventory.getItem(16).getType() == Material.BARRIER
+                            && inventory.getItem(18).getType() == Material.ARROW
+                            && !world.isChunkLoaded(COLD_STAFF_X >> 4, 0),
+                    "cold Java staff screen preserved action slots and rendered a neutral preview");
+            int previousTeleports = javaAdmin.teleports;
+            adminClick(javaAdmin, 12);
+            // The queued Java click starts the chunk request before this permission change.
+            Bukkit.getScheduler().runTask(probe, () -> javaAdmin.permission = null);
+            Bukkit.getScheduler().runTaskLater(probe, () -> {
+                try {
+                    require(javaAdmin.teleports == previousTeleports && javaAdmin.denied(),
+                            "a cold staff selection rechecked permission after loading");
+                    require(!world.isChunkLoaded(COLD_STAFF_X >> 4, 0), "cooled staff fixture again");
+                    bedrockAdmin.permission = RustBeds.ADMIN_PERMISSION;
+                    AdminBedsMenuHandler.openActionMenu(bedrockAdmin.player, owner, 0, coldPointId);
+                    SimpleForm form = (SimpleForm) formProvider.currentForm(bedrockAdmin.id);
+                    require(form.buttons().get(2).image() == null && !world.isChunkLoaded(COLD_STAFF_X >> 4, 0),
+                            "cold Bedrock staff preview carried no unverified image or chunk load");
+                    int oldCount = bedrockAdmin.teleports;
+                    choose(bedrockAdmin, "Teleport to bed");
+                    Bukkit.getScheduler().runTaskLater(probe, () -> {
+                        try {
+                            require(bedrockAdmin.teleports == oldCount + 1, "cold Bedrock staff choice verified and teleported");
+                            finish.accept(null);
+                        } catch (AssertionError error) {
+                            finish.accept(error);
+                        }
+                    }, 110L);
+                } catch (Exception | AssertionError failure) {
+                    finish.accept(failure);
+                }
+            }, 260L);
+        } catch (Exception | AssertionError failure) {
+            finish.accept(failure);
+        }
     }
 
     private void openActions(TestPlayer admin) {

@@ -1,13 +1,9 @@
 package me.happy.rustbeds.listeners;
 
 import me.happy.rustbeds.RustBeds;
-import me.happy.rustbeds.models.BedData;
+import me.happy.rustbeds.utils.PlayerBedStore.DestroyedPoint;
 import org.bukkit.Bukkit;
-import org.bukkit.ChatColor;
-import org.bukkit.Location;
-import org.bukkit.Material;
 import org.bukkit.block.Block;
-import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.type.Bed;
@@ -20,25 +16,31 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockBurnEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockMultiPlaceEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 
-import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 
 import static me.happy.rustbeds.utils.BedsUtils.checkIfIsRespawnPoint;
-import static me.happy.rustbeds.utils.BedsUtils.readRespawnPointUuid;
 
 public class BedDestroyedListener implements Listener {
     private final RustBeds plugin;
+    private final Function<UUID, Player> connectedPlayer;
 
     public BedDestroyedListener(RustBeds plugin) {
+        this(plugin, Bukkit::getPlayer);
+    }
+
+    BedDestroyedListener(RustBeds plugin, Function<UUID, Player> connectedPlayer) {
         this.plugin = plugin;
+        this.connectedPlayer = connectedPlayer;
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -65,41 +67,81 @@ public class BedDestroyedListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockPlace(BlockPlaceEvent event) {
-        if (event.canBuild()) {
-            // The new bed or anchor must get a new identity when it is registered.
-            removePointAt(event.getBlockPlaced());
+        if (!event.canBuild()) {
+            return;
+        }
+        Set<Block> positions = new LinkedHashSet<>();
+        List<BlockState> replaced = event instanceof BlockMultiPlaceEvent multi
+                ? multi.getReplacedBlockStates() : List.of(event.getBlockReplacedState());
+        for (BlockState state : replaced) {
+            addPlacementPositions(positions, state.getBlock(), state.getBlockData());
+            addPlacementPositions(positions, state.getBlock(), state.getBlock().getBlockData());
+        }
+        addPlacementPositions(positions, event.getBlockPlaced(), event.getBlockPlaced().getBlockData());
+
+        Set<DestroyedPoint> bindings = new LinkedHashSet<>();
+        for (Block position : positions) {
+            addBinding(bindings, position, false);
+            addBinding(bindings, position, true);
+        }
+        reconcile(bindings);
+    }
+
+    private void addBinding(Set<DestroyedPoint> bindings, Block position, boolean anchor) {
+        DestroyedPoint binding = plugin.getPlayerBedStore().captureDestroyedPoint(position, anchor);
+        if (binding != null) {
+            bindings.add(binding);
+        }
+    }
+
+    private void addPlacementPositions(Set<Block> positions, Block block, BlockData data) {
+        if (data instanceof Bed bed) {
+            positions.add(block);
+            positions.add(block.getRelative(bed.getPart() == Bed.Part.HEAD
+                    ? bed.getFacing().getOppositeFace() : bed.getFacing()));
+        } else if (data instanceof RespawnAnchor) {
+            positions.add(block);
         }
     }
 
     private void queueExplosionCleanup(CapturedPoint origin, Collection<Block> blocks, Cancellable event) {
-        Map<String, List<CapturedPoint>> collateral = event.isCancelled() ? Map.of() : captureCollateral(blocks);
+        List<CapturedPoint> collateral = event.isCancelled() ? List.of() : captureCollateral(blocks);
         if (origin == null && collateral.isEmpty()) {
             return;
         }
 
+        // A failed capture must not resolve to a new registration made before the next-tick check.
+        Set<DestroyedPoint> unresolved = new LinkedHashSet<>();
+        if (origin != null && origin.binding().uuid() == null) {
+            unresolved.add(origin.binding());
+        }
+        collateral.stream().map(CapturedPoint::binding).filter(point -> point.uuid() == null).forEach(unresolved::add);
+        var store = plugin.getPlayerBedStore();
+        store.holdUnresolvedExplosionCaptures(unresolved);
         Bukkit.getScheduler().runTask(plugin, () -> {
-            // Paper may have removed the origin before firing the event, including for a cancelled explosion.
-            boolean originDestroyed = origin != null && origin.isDestroyed();
-            if (originDestroyed) {
-                notifyOwners(origin);
-            }
-            if (!event.isCancelled()) {
-                collateral.forEach((uuid, pieces) -> {
-                    if (!originDestroyed || !origin.uuid().equals(uuid)) {
-                        pieces.stream().filter(CapturedPoint::isDestroyed).findFirst().ifPresent(this::notifyOwners);
-                    }
-                });
+            try {
+                // Paper may have removed the origin before firing the event, including for a cancelled explosion.
+                Set<DestroyedPoint> destroyed = new LinkedHashSet<>();
+                if (origin != null && origin.isDestroyed()) {
+                    destroyed.add(origin.binding());
+                }
+                if (!event.isCancelled()) {
+                    collateral.stream().filter(CapturedPoint::isDestroyed).map(CapturedPoint::binding)
+                            .forEach(destroyed::add);
+                }
+                reconcile(destroyed);
+            } finally {
+                store.releaseUnresolvedExplosionCaptures(unresolved);
             }
         });
     }
 
-    private Map<String, List<CapturedPoint>> captureCollateral(Collection<Block> blocks) {
-        Map<String, List<CapturedPoint>> collateral = new LinkedHashMap<>();
+    private List<CapturedPoint> captureCollateral(Collection<Block> blocks) {
+        List<CapturedPoint> collateral = new ArrayList<>();
         for (Block block : blocks) {
             CapturedPoint point = captureLivePoint(block);
             if (point != null) {
-                // Retain each affected half so either confirmed loss removes the shared registry entry.
-                collateral.computeIfAbsent(point.uuid(), ignored -> new ArrayList<>(2)).add(point);
+                collateral.add(point);
             }
         }
         return collateral;
@@ -108,7 +150,7 @@ public class BedDestroyedListener implements Listener {
     private void removePointAt(Block block) {
         CapturedPoint point = captureLivePoint(block);
         if (point != null) {
-            notifyOwners(point);
+            reconcile(List.of(point.binding()));
         }
     }
 
@@ -118,98 +160,49 @@ public class BedDestroyedListener implements Listener {
 
     private CapturedPoint capturePoint(Block block, BlockData data) {
         Block point;
-        BlockFace facing;
-        Bed.Part part;
-        if (data instanceof Bed bed) {
-            facing = bed.getFacing();
-            part = bed.getPart();
-            point = part == Bed.Part.HEAD ? block : block.getRelative(facing);
-        } else if (data instanceof RespawnAnchor) {
-            facing = null;
-            part = null;
+        boolean anchor = data instanceof RespawnAnchor;
+        if (anchor) {
             point = block;
+        } else if (data instanceof Bed bed) {
+            point = bed.getPart() == Bed.Part.HEAD ? block : block.getRelative(bed.getFacing());
         } else {
             return null;
         }
 
-        try {
-            String uuid = readRespawnPointUuid(point, data.getMaterial() == Material.RESPAWN_ANCHOR);
-            return uuid == null ? null : new CapturedPoint(point, block, uuid, data.getMaterial(), facing, part);
-        } catch (SQLException exception) {
-            plugin.getLogger().warning("Could not read respawn point UUID at " + point.getLocation() + ": "
-                    + exception.getMessage());
-            return null;
-        }
+        DestroyedPoint binding = plugin.getPlayerBedStore().captureDestroyedPoint(point, anchor);
+        return binding == null ? null : new CapturedPoint(binding, block, data);
     }
 
-    private void notifyOwners(CapturedPoint point) {
-        Map<UUID, BedData> removed;
-        try {
-            removed = plugin.getPlayerBedStore().removeDestroyedPoint(point.uuid(), point.isAnchor());
-        } catch (SQLException exception) {
-            plugin.getLogger().warning("Could not remove destroyed respawn point " + point.uuid() + ": "
-                    + exception.getMessage());
+    private void reconcile(Collection<DestroyedPoint> points) {
+        if (points.isEmpty()) {
             return;
         }
-
-        for (var entry : removed.entrySet()) {
-            UUID ownerId = entry.getKey();
-            String message = buildDestroyedMessage(entry.getValue(), point.registeredBlock().getLocation());
-            Player owner = Bukkit.getPlayer(ownerId);
-            if (owner == null || !owner.isConnected()) {
-                plugin.getPlayerBedStore().queuePendingMessage(ownerId, message);
-            } else {
-                owner.sendMessage(message);
-            }
-        }
+        plugin.getPlayerBedStore().recordDestroyedPoints(points);
+        retryDestroyedPoints();
     }
 
-    private record CapturedPoint(Block registeredBlock, Block affectedBlock, String uuid, Material material,
-                                 BlockFace facing, Bed.Part part) {
-        boolean isAnchor() {
-            return material == Material.RESPAWN_ANCHOR;
-        }
+    public void retryDestroyedPoints() {
+        var store = plugin.getPlayerBedStore();
+        store.retryDestroyedPoints().forEach((owner, notices) -> {
+            Player player = connectedPlayer.apply(owner);
+            if (player != null) {
+                PlayerJoinListener.deliverPendingMessages(store, player, notices);
+            }
+        });
+    }
 
+    private record CapturedPoint(DestroyedPoint binding, Block affectedBlock, BlockData originalData) {
         boolean isDestroyed() {
             var world = affectedBlock.getWorld();
             return Bukkit.getWorld(world.getUID()) == world && !isStillPresent();
         }
 
         private boolean isStillPresent() {
-            if (isAnchor()) {
-                return affectedBlock.getType() == material;
+            if (originalData instanceof Bed original) {
+                return affectedBlock.getBlockData() instanceof Bed bed && bed.getMaterial() == original.getMaterial()
+                        && bed.getPart() == original.getPart() && bed.getFacing() == original.getFacing();
             }
-            return affectedBlock.getBlockData() instanceof Bed bed && bed.getMaterial() == material
-                    && bed.getPart() == part && bed.getFacing() == facing;
+            return affectedBlock.getType() == originalData.getMaterial();
         }
     }
-
-    private String buildDestroyedMessage(BedData bedData, Location location) {
-        if (bedData.hasCustomName()) {
-            return ChatColor.RED + plugin.message(
-                    bedData.isRespawnAnchor() ? "anchor-destroyed-message" : "bed-destroyed-message",
-                    bedData.isRespawnAnchor()
-                            ? "Your saved respawn anchor {1} was destroyed and removed."
-                            : "Your saved bed {1} was destroyed and removed.")
-                    .replace("{1}", bedData.getBedName());
-        }
-
-        return buildLocationDestroyedMessage(location, bedData.isRespawnAnchor());
-    }
-
-    private String buildLocationDestroyedMessage(Location location, boolean respawnAnchor) {
-        String worldName = location.getWorld() == null ? "unknown" : location.getWorld().getName();
-        return ChatColor.RED + plugin.message(
-                respawnAnchor ? "anchor-destroyed-message-location" : "bed-destroyed-message-location",
-                respawnAnchor
-                        ? "Your saved respawn anchor at {1} in {2} was destroyed and removed."
-                        : "Your saved bed at {1} in {2} was destroyed and removed.")
-                .replace("{1}", formatCoords(location))
-                .replace("{2}", worldName);
-    }
-
-    private String formatCoords(Location location) {
-        return "X: " + location.getBlockX() + " Y: " + location.getBlockY() + " Z: " + location.getBlockZ();
-    }
-
 }

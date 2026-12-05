@@ -38,7 +38,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Level;
 
-/** Exercises both registration listeners with real Paper blocks, worlds and SQLite stores. */
+/** Runs the gameplay preflight with real Paper blocks, worlds and SQLite stores. */
 public final class RegistrationQuotaProbe extends JavaPlugin {
     private final UUID playerId = UUID.randomUUID();
     private final List<String> messages = new ArrayList<>();
@@ -54,6 +54,10 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
                 getLogger().info("REGISTRATION_QUOTA_PROBE_PASSED");
                 RegistrationInteractionChecks.run(this, rustBeds, playerWorld);
                 getLogger().info("REGISTRATION_INTERACTION_PROBE_PASSED");
+                SpawnEventOrderingChecks.run(this, rustBeds, playerWorld);
+                getLogger().info("SPAWN_EVENT_ORDERING_PROBE_PASSED");
+                AuditLogChecks.run(rustBeds, playerWorld);
+                getLogger().info("AUDIT_LOG_FORMAT_PROBE_PASSED");
                 OwnershipTransactionChecks.run(rustBeds, playerWorld);
                 getLogger().info("OWNERSHIP_TRANSACTION_PROBE_PASSED");
                 SavedPointPersistenceChecks.run(rustBeds, playerWorld);
@@ -130,7 +134,9 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
 
     private void finish(Throwable failure) {
         if (failure != null) {
-            getLogger().log(Level.SEVERE, "RUSTBEDS_PROBE_FAILED", failure);
+            getLogger().log(Level.SEVERE, "RUSTBEDS_PROBE_FAILED: " + failure, failure);
+        } else {
+            getLogger().info("RUSTBEDS_PREFLIGHT_PASSED");
         }
         Bukkit.shutdown();
     }
@@ -195,8 +201,8 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
             rustBeds.getConfig().set("link-worlds", true);
             Block extraBed = placeBed(home, 8);
             Block extraAnchor = placeAnchor(home, 12);
-            checkRegistryFailure(db, "bed_blocks", player, bedId, bed, oldBed, extraBed, extraAnchor);
-            checkRegistryFailure(db, "respawn_anchors", player, anchorId, anchor, oldAnchor, extraBed, extraAnchor);
+            checkRegistryFailure(db, "bed_blocks", player, bedId, bed, extraBed, extraAnchor);
+            checkRegistryFailure(db, "respawn_anchors", player, anchorId, anchor, extraBed, extraAnchor);
             withUnavailableTable(db, "player_beds", () -> {
                 try {
                     PlayerUtils.getPlayerBedsCount(player);
@@ -225,7 +231,7 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
     }
 
     private void checkRegistryFailure(Connection db, String table, Player player, String uuid, BedData data,
-            Block original, Block extraBed, Block extraAnchor) throws Exception {
+            Block extraBed, Block extraAnchor) throws Exception {
         withUnavailableTable(db, table, () -> {
             require(BedsUtils.checksIfBedExists(data, uuid) == Presence.UNVERIFIABLE, table + " read failure status");
             requireUnavailableMenus(player, uuid, data);
@@ -243,9 +249,7 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
             } finally {
                 rustBeds.getConfig().set("max-beds", 2);
             }
-            new BedDestroyedListener(rustBeds).onBlockBreak(new BlockBreakEvent(original, player));
             require(dataVersion(db) == version, table + " read failure caused no database writes");
-            require(savedPoint(uuid) != null, "destruction handler preserved ownership without a verified identity");
         });
         require(BedsUtils.verifyRespawnPoint(data, uuid) == Presence.PRESENT, "registry recovers after read failure");
         require(BedsUtils.getRespawnPointUuid(extraBed) == null && BedsUtils.getRespawnPointUuid(extraAnchor) == null,

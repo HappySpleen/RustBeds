@@ -5,10 +5,15 @@ import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.PlayerBedsData;
 import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
+import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.java.JavaPlugin;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,21 +22,27 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 public final class LegacyImportChecks {
     private static final String OWNERSHIP_MARKER = "legacy-bed-ownership-yaml-migrated";
     private static final String ANCHOR_MARKER = "legacy-respawn-anchor-yaml-migrated";
+    private static final String DISCOVERY_MARKER = "legacy-player-discovery-complete";
 
+    private final RustBeds plugin;
     private final PlayerBedStore beds;
     private final RespawnAnchorStore anchors;
     private final Path directory;
     private final Connection observer;
 
     private LegacyImportChecks(RustBeds plugin, Connection observer) {
+        this.plugin = plugin;
         this.beds = plugin.getPlayerBedStore();
         this.anchors = plugin.getRespawnAnchorStore();
         this.directory = plugin.getDataFolder().toPath();
@@ -45,8 +56,83 @@ public final class LegacyImportChecks {
             checks.playerData(world.getPersistentDataContainer());
             LegacyBedSerializationChecks.run();
             checks.historicalPlayerData(world.getPersistentDataContainer().getAdapterContext().newPersistentDataContainer());
-            checks.ownershipYaml();
+            checks.startupDiscovery(world);
+            try (var reads = new LegacyReads(plugin, world, List.of())) {
+                checks.ownershipYaml(reads);
+            }
             checks.anchorYaml();
+        }
+    }
+
+    public static void settingsReloadDiscovery(RustBeds plugin, World world) throws Exception {
+        List<UUID> roster = IntStream.range(0, 128).mapToObj(ignored -> UUID.randomUUID()).toList();
+        PlayerBedStore store = plugin.getPlayerBedStore();
+        try (var reads = new LegacyReads(plugin, world, roster)) {
+            var none = new ReadCounts(0, 0, 0, 0, 0);
+            plugin.reloadPluginSettings();
+            reads.expect("new settings reload", none);
+
+            UUID migrated = roster.getFirst();
+            reads.save(migrated).set(PluginKeys.beds(), PluginKeys.bedsDataType(),
+                    points(UUID.randomUUID().toString(), "Previously migrated point"));
+            require(store.importLegacyBeds(reads.player(migrated)) == LegacyImportResult.IMPORTED, "migrated fixture");
+            reads.reset();
+            plugin.reloadPluginSettings();
+            reads.expect("migrated settings reload", none);
+
+            UUID partial = roster.get(1);
+            String imported = UUID.randomUUID().toString();
+            var mixed = points(imported, "Partially imported point");
+            mixed.getPlayerBedData().put("invalid-id", point("Unresolved legacy point"));
+            reads.save(partial).set(PluginKeys.beds(), PluginKeys.bedsDataType(), mixed);
+            require(store.importLegacyBeds(reads.player(partial)) == LegacyImportResult.MALFORMED_SOURCE
+                    && store.readOwnedPoint(partial, imported) != null, "partial fixture");
+            reads.reset();
+            plugin.reloadPluginSettings();
+            reads.expect("partial settings reload without pending removals", none);
+        }
+    }
+
+    private void startupDiscovery(World world) throws Exception {
+        require(meta(DISCOVERY_MARKER), "fresh Paper startup records discovery after an empty roster");
+        execute("DELETE FROM meta WHERE key = '" + DISCOVERY_MARKER + "'");
+        UUID migrated = UUID.randomUUID();
+        UUID partial = UUID.randomUUID();
+        UUID empty = UUID.randomUUID();
+        var discover = PlayerBedStore.class.getDeclaredMethod("discoverLegacyPlayers");
+        discover.setAccessible(true);
+        try (var reads = new LegacyReads(plugin, world, List.of(migrated, partial, empty))) {
+            var oldSave = LegacyBedSerializationChecks.historicalSaves().getFirst();
+            reads.save(migrated).set(PluginKeys.beds(), PersistentDataType.BYTE_ARRAY, oldSave.payload());
+            String kept = UUID.randomUUID().toString();
+            var mixed = points(kept, "Valid point from partial source");
+            mixed.getPlayerBedData().put("invalid-id", point("Malformed offline point"));
+            var partialSave = reads.save(partial);
+            partialSave.set(PluginKeys.beds(), PluginKeys.bedsDataType(), mixed);
+            byte[] original = partialSave.get(PluginKeys.beds(), PersistentDataType.BYTE_ARRAY);
+
+            discover.invoke(beds);
+            reads.expect("startup with an incomplete upgrade", new ReadCounts(1, 0, 5, 2, 3));
+            BedData historical = beds.readOwnedPoint(migrated, LegacyBedSerializationChecks.POINT_ID);
+            require(historical != null && historical.getRespawnPointType() == BedData.RespawnPointType.BED
+                            && historical.isPrimary() && playerMarker(migrated),
+                    "bulk discovery imports offline PDC-only legacy beds");
+            require(beds.readOwnedPoint(partial, kept) != null && !playerMarker(partial) && !meta(DISCOVERY_MARKER)
+                            && Arrays.equals(original, partialSave.get(PluginKeys.beds(), PersistentDataType.BYTE_ARRAY)),
+                    "partial startup preserves useful rows and leaves discovery eligible for retry");
+
+            beds.reload();
+            reads.expect("reload while startup discovery remains incomplete", new ReadCounts(0, 0, 0, 0, 0));
+            mixed.getPlayerBedData().remove("invalid-id");
+            partialSave.set(PluginKeys.beds(), PluginKeys.bedsDataType(), mixed);
+            discover.invoke(beds);
+            reads.expect("startup after repair", new ReadCounts(1, 0, 4, 1, 2));
+            require(playerMarker(partial) && meta(DISCOVERY_MARKER), "repaired upgrade completes discovery");
+
+            try (var reopened = new PlayerBedStore(plugin)) {
+                require(reopened.readOwnedPoint(partial, kept) != null, "reopened store retains repaired ownership");
+                reads.expect("startup after completed discovery", new ReadCounts(0, 0, 0, 0, 0));
+            }
         }
     }
 
@@ -70,7 +156,8 @@ public final class LegacyImportChecks {
             require(beds.importLegacyBeds(player) == LegacyImportResult.IMPORTED && playerMarker(playerId),
                     "historical PDC payload imports into SQLite after correction");
             BedData point = beds.readOwnedPoint(playerId, LegacyBedSerializationChecks.POINT_ID);
-            require(point != null && save.name().equals(point.getBedName()) && point.getBedMaterial() == save.material()
+            require(point != null && point.isRespawnAnchor() == (save.material() == Material.RESPAWN_ANCHOR)
+                            && save.name().equals(point.getBedName()) && point.getBedMaterial() == save.material()
                             && point.isPrimary() && "legacy.world".equals(point.getBedWorld())
                             && Arrays.equals(payload, data.get(key, PersistentDataType.BYTE_ARRAY)),
                     "historical SQLite point and original PDC bytes are intact");
@@ -129,21 +216,23 @@ public final class LegacyImportChecks {
         }
     }
 
-    private void ownershipYaml() throws Exception {
+    private void ownershipYaml(LegacyReads reads) throws Exception {
         Path file = directory.resolve("bed-ownership.yml");
-        require(importOwnership(Map.of()) == LegacyImportResult.SOURCE_MISSING && !meta(OWNERSHIP_MARKER),
+        require(importOwnership() == LegacyImportResult.SOURCE_MISSING && !meta(OWNERSHIP_MARKER),
                 "missing ownership file stays eligible for import");
         Files.createDirectory(file);
         try {
-            require(importOwnership(Map.of()) == LegacyImportResult.SOURCE_READ_FAILED,
+            require(importOwnership() == LegacyImportResult.SOURCE_READ_FAILED,
                     "unreadable ownership path is distinct from a missing file");
         } finally {
             Files.delete(file);
         }
 
         UUID player = UUID.randomUUID();
+        UUID latePlayer = UUID.randomUUID();
         String removed = UUID.randomUUID().toString();
         String kept = UUID.randomUUID().toString();
+        String lateRemoval = UUID.randomUUID().toString();
         var points = points(removed, "Destroyed legacy point");
         BedData keptPoint = point("Kept current point");
         keptPoint.setPrimary(false);
@@ -152,11 +241,12 @@ public final class LegacyImportChecks {
         require(beds.queuePendingMessage(player, "Already queued"), "existing message committed");
         byte[] invalidEncoding = {(byte) 0xC3, (byte) 0x28};
         Files.write(file, invalidEncoding);
-        require(importOwnership(Map.of()) == LegacyImportResult.MALFORMED_SOURCE
+        require(importOwnership() == LegacyImportResult.MALFORMED_SOURCE
                         && !meta(OWNERSHIP_MARKER) && Arrays.equals(invalidEncoding, Files.readAllBytes(file)),
                 "malformed UTF-8 is a data error and the file is preserved");
         String removals = "pending-removals:\n  " + player + ":\n  - " + removed + "\n  - "
-                + removed.toUpperCase(Locale.ROOT) + "\n";
+                + removed.toUpperCase(Locale.ROOT) + "\n  " + latePlayer + ":\n  - "
+                + lateRemoval.toUpperCase(Locale.ROOT) + "\n";
         assertMalformedOwnership(file, removals + "pending-messages:\n  " + player + ": [42]\n", player, removed);
         assertMalformedOwnership(file, "pending-removals: [\n", player, removed);
         assertMalformedOwnership(file, "pending-messages: {}\npending-messages: {}\n", player, removed);
@@ -171,27 +261,38 @@ public final class LegacyImportChecks {
                   - Second legacy message
                 """.formatted(removals, player);
         Files.writeString(file, valid);
-        require(importOwnership(Map.of(player, LegacyImportResult.MALFORMED_SOURCE))
-                        == LegacyImportResult.MALFORMED_SOURCE
+        var playerSave = reads.save(player);
+        playerSave.set(PluginKeys.beds(), PersistentDataType.STRING, "Needs repair");
+        require(importOwnership() == LegacyImportResult.MALFORMED_SOURCE
                         && beds.readOwnedPoint(player, removed) != null && !meta(OWNERSHIP_MARKER),
                 "pending removals wait for a failed player-data import to be resolved");
+        reads.expect("pending removals with a failed source", new ReadCounts(0, 1, 1, 0, 1));
+        String unscanned = UUID.randomUUID().toString();
+        var oldSave = points(removed, "Outdated point name");
+        oldSave.getPlayerBedData().put(unscanned, point("Unscanned point discovered through pending removals"));
+        playerSave.set(PluginKeys.beds(), PluginKeys.bedsDataType(), oldSave);
         execute("""
                 CREATE TRIGGER fail_legacy_message BEFORE INSERT ON pending_messages
                 WHEN NEW.message = 'Second legacy message'
                 BEGIN SELECT RAISE(ABORT, 'ownership migration interrupted'); END
                 """);
         try {
-            require(importOwnership(Map.of()) == LegacyImportResult.STORAGE_FAILED,
+            require(importOwnership() == LegacyImportResult.STORAGE_FAILED,
                     "ownership write failure is classified");
             require(beds.readOwnedPoint(player, removed).isPrimary() && !meta(OWNERSHIP_MARKER),
                     "ownership failure restored removed row, primary selection, and marker state");
+            require(playerMarker(player) && beds.readOwnedPoint(player, unscanned) != null,
+                    "a named player outside the offline roster was imported before applying removals");
+            require(!pointMarker(latePlayer, lateRemoval), "ownership write failure rolled back the removal marker");
             require(pending(player).equals(List.of("Already queued")), "earlier queued messages rolled back");
             require(Files.readString(file).equals(valid), "ownership source survives failure");
         } finally {
             execute("DROP TRIGGER fail_legacy_message");
         }
-        require(importOwnership(Map.of()) == LegacyImportResult.IMPORTED && meta(OWNERSHIP_MARKER),
-                "ownership YAML commits on retry");
+        reads.expect("pending removals after source repair with a failed commit", new ReadCounts(0, 2, 3, 2, 2));
+        plugin.reloadPluginSettings();
+        reads.expect("settings reload with pending removals", new ReadCounts(0, 2, 2, 1, 1));
+        require(meta(OWNERSHIP_MARKER), "ownership YAML commits on settings reload retry");
         require(beds.readOwnedPoint(player, removed) == null && beds.readOwnedPoint(player, kept).isPrimary(),
                 "legacy removal applied once with a fallback primary");
         List<String> messages = pending(player);
@@ -199,14 +300,27 @@ public final class LegacyImportChecks {
                         && messages.get(1).contains("Destroyed legacy point")
                         && messages.subList(2, 4).equals(List.of("First legacy message", "Second legacy message")),
                 "duplicate removals and messages coalesced in source order");
-        require(importOwnership(Map.of()) == LegacyImportResult.ALREADY_IMPORTED
+        require(importOwnership() == LegacyImportResult.ALREADY_IMPORTED
                         && pending(player).equals(messages) && Files.readString(file).equals(valid),
                 "ownership retry after success does not replay or rewrite the source");
+        require(beds.importLegacyBeds(reads.player(player)) == LegacyImportResult.ALREADY_IMPORTED
+                        && beds.readOwnedPoint(player, removed) == null,
+                "a completed player import cannot resurrect an applied pending removal");
+        require(!playerMarker(latePlayer) && pointMarker(latePlayer, lateRemoval),
+                "a missing player save records only the removed ID");
+        String lateKept = UUID.randomUUID().toString();
+        var restored = points(lateRemoval.toUpperCase(Locale.ROOT), "Removed point from restored save");
+        restored.getPlayerBedData().put(lateKept, point("Other point from restored save"));
+        reads.save(latePlayer).set(PluginKeys.beds(), PluginKeys.bedsDataType(), restored);
+        require(beds.importLegacyBeds(reads.player(latePlayer)) == LegacyImportResult.IMPORTED
+                        && beds.readOwnedPoint(latePlayer, lateRemoval.toUpperCase(Locale.ROOT)) == null
+                        && beds.readOwnedPoint(latePlayer, lateKept).isPrimary(),
+                "a later player save cannot resurrect the removed ID and can still import its other points");
     }
 
     private void assertMalformedOwnership(Path file, String contents, UUID player, String uuid) throws Exception {
         Files.writeString(file, contents);
-        require(importOwnership(Map.of()) == LegacyImportResult.MALFORMED_SOURCE
+        require(importOwnership() == LegacyImportResult.MALFORMED_SOURCE
                         && beds.readOwnedPoint(player, uuid) != null && !meta(OWNERSHIP_MARKER)
                         && Files.readString(file).equals(contents),
                 "malformed ownership YAML cannot apply any removals or completion marker");
@@ -267,10 +381,10 @@ public final class LegacyImportChecks {
                 "malformed anchor YAML did not import any earlier valid record");
     }
 
-    private LegacyImportResult importOwnership(Map<UUID, LegacyImportResult> failedPlayerImports) throws Exception {
-        var migrate = PlayerBedStore.class.getDeclaredMethod("migrateLegacyOwnershipYaml", Map.class);
+    private LegacyImportResult importOwnership() throws Exception {
+        var migrate = PlayerBedStore.class.getDeclaredMethod("migrateLegacyOwnershipYaml");
         migrate.setAccessible(true);
-        return (LegacyImportResult) migrate.invoke(beds, failedPlayerImports);
+        return (LegacyImportResult) migrate.invoke(beds);
     }
 
     private LegacyImportResult importAnchors() throws Exception {
@@ -314,6 +428,17 @@ public final class LegacyImportChecks {
         return markerExists("SELECT 1 FROM legacy_player_imports WHERE player_uuid = ?", player.toString());
     }
 
+    private boolean pointMarker(UUID player, String point) throws SQLException {
+        try (var statement = observer.prepareStatement(
+                "SELECT 1 FROM legacy_player_point_imports WHERE player_uuid = ? AND bed_uuid = ?")) {
+            statement.setString(1, player.toString());
+            statement.setString(2, point);
+            try (var rows = statement.executeQuery()) {
+                return rows.next();
+            }
+        }
+    }
+
     private boolean meta(String key) throws SQLException {
         return markerExists("SELECT 1 FROM meta WHERE key = ?", key);
     }
@@ -345,12 +470,114 @@ public final class LegacyImportChecks {
     }
 
     private static OfflinePlayer offlinePlayer(UUID id, PersistentDataContainer data) {
+        return offlinePlayer(id, () -> data);
+    }
+
+    private static OfflinePlayer offlinePlayer(UUID id, Supplier<PersistentDataContainer> readData) {
         return (OfflinePlayer) Proxy.newProxyInstance(LegacyImportChecks.class.getClassLoader(),
                 new Class<?>[] {OfflinePlayer.class}, (proxy, method, args) -> switch (method.getName()) {
                     case "getUniqueId" -> id;
-                    case "getPersistentDataContainer" -> data;
+                    case "getPersistentDataContainer" -> readData.get();
                     default -> throw new UnsupportedOperationException(method.toString());
                 });
+    }
+
+    private record ReadCounts(int scans, int lookups, int playerMarkers, int pointMarkers, int pdcReads) {}
+
+    private static final class LegacyReads implements AutoCloseable {
+        private final RustBeds plugin;
+        private final PlayerBedStore store;
+        private final Field serverField = JavaPlugin.class.getDeclaredField("server");
+        private final Field connectionField = PlayerBedStore.class.getDeclaredField("connection");
+        private final Server server;
+        private final Connection connection;
+        private final OfflinePlayer[] roster;
+        private final PersistentDataContainer empty;
+        private final Map<UUID, PersistentDataContainer> saves = new HashMap<>();
+        private int scans;
+        private int lookups;
+        private int playerMarkers;
+        private int pointMarkers;
+        private int pdcReads;
+
+        LegacyReads(RustBeds plugin, World world, List<UUID> roster) throws ReflectiveOperationException {
+            this.plugin = plugin;
+            this.store = plugin.getPlayerBedStore();
+            this.roster = roster.stream().map(this::player).toArray(OfflinePlayer[]::new);
+            empty = world.getPersistentDataContainer().getAdapterContext().newPersistentDataContainer();
+            serverField.setAccessible(true);
+            connectionField.setAccessible(true);
+            server = plugin.getServer();
+            connection = (Connection) connectionField.get(store);
+            serverField.set(plugin, Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[] {Server.class}, this::countServerRead));
+            connectionField.set(store, Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[] {Connection.class}, this::countMarkerRead));
+        }
+
+        PersistentDataContainer save(UUID id) {
+            return saves.computeIfAbsent(id, ignored -> empty.getAdapterContext().newPersistentDataContainer());
+        }
+
+        OfflinePlayer player(UUID id) {
+            return offlinePlayer(id, () -> {
+                pdcReads++;
+                return saves.getOrDefault(id, empty);
+            });
+        }
+
+        private Object countServerRead(Object proxy, Method method, Object[] args) throws Throwable {
+            if (method.getName().equals("getOfflinePlayers")) {
+                scans++;
+                return roster;
+            }
+            if (method.getName().equals("getOfflinePlayer") && args[0] instanceof UUID id) {
+                lookups++;
+                return player(id);
+            }
+            return invoke(server, method, args);
+        }
+
+        private Object countMarkerRead(Object proxy, Method method, Object[] args) throws Throwable {
+            if (method.getName().equals("prepareStatement") && args[0] instanceof String sql) {
+                if (sql.startsWith("SELECT 1 FROM legacy_player_imports")) {
+                    playerMarkers++;
+                }
+                if (sql.startsWith("SELECT bed_uuid FROM legacy_player_point_imports")) {
+                    pointMarkers++;
+                }
+            }
+            return invoke(connection, method, args);
+        }
+
+        private static Object invoke(Object target, Method method, Object[] args) throws Throwable {
+            try {
+                return method.invoke(target, args);
+            } catch (InvocationTargetException exception) {
+                throw exception.getCause();
+            }
+        }
+
+        void expect(String fixture, ReadCounts expected) {
+            var actual = new ReadCounts(scans, lookups, playerMarkers, pointMarkers, pdcReads);
+            plugin.getLogger().info("Legacy reads for " + fixture + " " + actual);
+            require(actual.equals(expected), fixture + " expected " + expected + ", got " + actual);
+            reset();
+        }
+
+        void reset() {
+            scans = 0;
+            lookups = 0;
+            playerMarkers = 0;
+            pointMarkers = 0;
+            pdcReads = 0;
+        }
+
+        @Override
+        public void close() throws IllegalAccessException {
+            serverField.set(plugin, server);
+            connectionField.set(store, connection);
+        }
     }
 
     private static void require(boolean condition, String message) {

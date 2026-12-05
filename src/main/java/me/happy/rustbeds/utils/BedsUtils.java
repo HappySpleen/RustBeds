@@ -2,6 +2,7 @@ package me.happy.rustbeds.utils;
 
 import me.happy.rustbeds.RustBeds;
 import me.happy.rustbeds.models.BedData;
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
@@ -16,11 +17,17 @@ import org.bukkit.permissions.PermissionAttachmentInfo;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 
 public class BedsUtils {
     static RustBeds plugin = RustBeds.getInstance();
+    private static final Map<HeldChunk, Integer> POINT_CHUNK_HOLDS = new HashMap<>();
 
     public static BedData removePlayerBed(String uuid, OfflinePlayer player) throws SQLException {
         return player == null ? null : plugin.getPlayerBedStore().removePlayerBed(player.getUniqueId(), uuid);
@@ -32,7 +39,10 @@ public class BedsUtils {
         UNVERIFIABLE
     }
 
-    public record PointInspection(Presence presence, BlockData blockData) {
+    public record PointInspection(Presence presence, BlockData blockData, boolean chunkUnloaded) {
+        private PointInspection(Presence presence, BlockData blockData) {
+            this(presence, blockData, false);
+        }
     }
 
     public static Presence checksIfBedExists(BedData savedPoint, String uuid) {
@@ -59,7 +69,7 @@ public class BedsUtils {
         }
         World world = location.getWorld();
         if (!loadChunks && !world.isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)) {
-            return new PointInspection(Presence.UNVERIFIABLE, null);
+            return new PointInspection(Presence.UNVERIFIABLE, null, true);
         }
         Block block = world.getBlockAt(location);
         BlockData data = block.getBlockData();
@@ -72,7 +82,7 @@ public class BedsUtils {
             BlockFace counterpart = counterpartDirection(bed);
             if (!loadChunks && !world.isChunkLoaded((block.getX() + counterpart.getModX()) >> 4,
                     (block.getZ() + counterpart.getModZ()) >> 4)) {
-                return new PointInspection(Presence.UNVERIFIABLE, null);
+                return new PointInspection(Presence.UNVERIFIABLE, null, true);
             }
             point = getCompleteBedHead(block, bed);
         }
@@ -88,6 +98,118 @@ public class BedsUtils {
             plugin.getLogger().log(Level.FINE, "Could not verify respawn point " + uuid, exception);
             return new PointInspection(Presence.UNVERIFIABLE, null);
         }
+    }
+
+    /** Waits for existing chunks containing the selected point and, for a bed, its other half. */
+    public static boolean waitForPointPresence(BedData point, BooleanSupplier isCurrent, Runnable retry) {
+        Location location = point.getBedLocation();
+        if (location == null || !location.isWorldLoaded()) {
+            return false;
+        }
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        Runnable retryIfCurrent = () -> {
+            if (isCurrent.getAsBoolean()) {
+                retry.run();
+            }
+        };
+        CompletableFuture<Void> chunk = RespawnSafetyUtils.requestExistingChunks(location, 0);
+        if (chunk != null) {
+            resumeAfterChunks(chunk, deadline, () -> {
+                if (isCurrent.getAsBoolean() && !waitForOtherBedHalf(point, location, deadline, retryIfCurrent)) {
+                    retry.run();
+                }
+            });
+            return true;
+        }
+        return waitForOtherBedHalf(point, location, deadline, retryIfCurrent);
+    }
+
+    private static boolean waitForOtherBedHalf(BedData point, Location location, long deadline, Runnable retry) {
+        if (point.isRespawnAnchor() || !location.isWorldLoaded() || System.nanoTime() >= deadline) {
+            return false;
+        }
+        int x = location.getBlockX();
+        int z = location.getBlockZ();
+        if ((x & 15) != 0 && (x & 15) != 15 && (z & 15) != 0 && (z & 15) != 15) {
+            return false;
+        }
+        World world = location.getWorld();
+        if (!world.isChunkLoaded(x >> 4, z >> 4) || !(world.getBlockAt(location).getBlockData() instanceof Bed bed)) {
+            return false;
+        }
+        BlockFace other = counterpartDirection(bed);
+        Location otherHalf = location.clone().add(other.getModX(), 0, other.getModZ());
+        if (world.isChunkLoaded(otherHalf.getBlockX() >> 4, otherHalf.getBlockZ() >> 4)) {
+            return false;
+        }
+
+        // Paper may release the first async load before the second half finishes loading.
+        HeldChunk firstHalf = new HeldChunk(world, x >> 4, z >> 4);
+        boolean held = holdLoadedChunk(firstHalf);
+        var chunk = RespawnSafetyUtils.requestExistingChunks(otherHalf, 0);
+        if (chunk == null) {
+            if (held) {
+                releaseChunk(firstHalf);
+            }
+            return false;
+        }
+        resumeAfterChunks(chunk, deadline, () -> {
+            try {
+                retry.run();
+            } finally {
+                if (held) {
+                    releaseChunk(firstHalf);
+                }
+            }
+        });
+        return true;
+    }
+
+    private static boolean holdLoadedChunk(HeldChunk chunk) {
+        Integer holds = POINT_CHUNK_HOLDS.get(chunk);
+        if (holds == null && !chunk.world().addPluginChunkTicket(chunk.x(), chunk.z(), plugin)) {
+            // A ticket held by another plugin operation already keeps this chunk present.
+            return false;
+        }
+        POINT_CHUNK_HOLDS.put(chunk, holds == null ? 1 : holds + 1);
+        return true;
+    }
+
+    private static void releaseChunk(HeldChunk chunk) {
+        int remaining = POINT_CHUNK_HOLDS.getOrDefault(chunk, 1) - 1;
+        if (remaining == 0) {
+            POINT_CHUNK_HOLDS.remove(chunk);
+            if (Bukkit.getWorld(chunk.world().getUID()) == chunk.world()) {
+                chunk.world().removePluginChunkTicket(chunk.x(), chunk.z(), plugin);
+            }
+        } else {
+            POINT_CHUNK_HOLDS.put(chunk, remaining);
+        }
+    }
+
+    public static void releasePointChunkHolds() {
+        for (HeldChunk chunk : POINT_CHUNK_HOLDS.keySet()) {
+            if (Bukkit.getWorld(chunk.world().getUID()) == chunk.world()) {
+                chunk.world().removePluginChunkTicket(chunk.x(), chunk.z(), plugin);
+            }
+        }
+        POINT_CHUNK_HOLDS.clear();
+    }
+
+    private record HeldChunk(World world, int x, int z) {
+    }
+
+    private static void resumeAfterChunks(CompletableFuture<Void> chunks, long deadline, Runnable retry) {
+        chunks.orTimeout(Math.max(1L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS).whenComplete((ignored, failure) -> {
+            if (plugin.isEnabled()) {
+                if (Bukkit.isPrimaryThread()) {
+                    retry.run();
+                } else {
+                    Bukkit.getScheduler().runTask(plugin, retry);
+                }
+            }
+        });
     }
 
     public static Block checkIfIsBed(Block block) {
@@ -173,12 +295,11 @@ public class BedsUtils {
         return readRespawnPointUuid(point, point.getType() == Material.RESPAWN_ANCHOR);
     }
 
-    // The caller supplies the captured type at the registered position, which may now be air.
     public static String readRespawnPointUuid(Block point, boolean anchor) throws SQLException {
-        if (anchor) {
-            return plugin.getRespawnAnchorStore().readAnchorUuid(point.getLocation());
-        }
-        return plugin.getBedBlockStore().readUuid(point);
+        String uuid = anchor ? plugin.getRespawnAnchorStore().readAnchorUuid(point.getLocation())
+                : plugin.getBedBlockStore().readUuid(point);
+        plugin.getPlayerBedStore().checkRespawnPointBinding(point, anchor, uuid);
+        return uuid;
     }
 
     public static boolean consumeRespawnAnchorCharge(BedData savedRespawnPoint, String selectedUuid) {

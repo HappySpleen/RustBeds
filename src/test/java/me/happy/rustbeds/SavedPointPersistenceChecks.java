@@ -63,6 +63,7 @@ final class SavedPointPersistenceChecks {
             checks.runtimeFailureRollsBack();
             checks.malformedImportIsRetryable(world.getPersistentDataContainer());
             checks.mixedStoredRows(plugin, world);
+            checks.targetedEditsAndPrimaryRecovery(world);
             checks.partiallyValidLegacyData(world.getPersistentDataContainer());
             checks.coordinateEncodings(world);
             require(checks.store.savePlayerBeds(checks.owner, checks.replacement), "replacement can be retried");
@@ -125,10 +126,13 @@ final class SavedPointPersistenceChecks {
         var playerMenu = RespawnMenuHandler.class.getDeclaredMethod("getMenuPoints", Player.class);
         playerMenu.setAccessible(true);
         require(((List<?>) playerMenu.invoke(null, player)).size() == 2, "player menus omit malformed point rows");
-        var adminMenu = AdminBedsMenuHandler.class.getDeclaredMethod("getOwnerBedEntries", OfflinePlayer.class,
-                boolean.class);
+        var adminMenu = AdminBedsMenuHandler.class.getDeclaredMethod("getOwnerBedPage", OfflinePlayer.class,
+                int.class);
         adminMenu.setAccessible(true);
-        var entries = (List<?>) adminMenu.invoke(null, player, true);
+        var page = adminMenu.invoke(null, player, 0);
+        var pageEntries = page.getClass().getDeclaredMethod("entries");
+        pageEntries.setAccessible(true);
+        var entries = (List<?>) pageEntries.invoke(page);
         require(entries.size() == 2 && entries.stream().map(BedMenuEntry.class::cast).anyMatch(entry ->
                         entry.uuid().equals(unloaded) && entry.status() == BedStatus.UNVERIFIABLE
                                 && entry.liveMaterial() == null),
@@ -146,6 +150,114 @@ final class SavedPointPersistenceChecks {
             statement.executeUpdate();
         }
         require(store.readOwnedPoint(playerId, repairable) != null, "a corrected SQLite row is usable again");
+    }
+
+    private void targetedEditsAndPrimaryRecovery(World world) throws SQLException {
+        UUID ownerId = UUID.randomUUID();
+        UUID otherOwner = UUID.randomUUID();
+        String older = "10000000-0000-0000-0000-0000000000AB";
+        String newer = "20000000-0000-0000-0000-0000000000ab";
+        String laterName = "00000000-0000-0000-0000-000000000001";
+        String damaged = "00000000-0000-0000-0000-000000000002";
+        String alias = "00000000-0000-0000-0000-0000000000ab";
+        insertRaw(ownerId, new RawPoint(older, "bed", "minecraft:red_bed", "1:64:3", "1:65:3", world.getName(), 1));
+        insertRaw(ownerId, new RawPoint(newer, "BED", "RED_BED", "2:64:3", "2:65:3", world.getName(), 1));
+        insertRaw(ownerId, new RawPoint(laterName, "BED", "RED_BED", "3:64:3", "3:65:3", world.getName(), 0));
+        insertRaw(ownerId, new RawPoint(damaged, "UNKNOWN", "RED_BED", "4:64:3", "4:65:3", world.getName(), 1));
+        insertRaw(ownerId, new RawPoint(alias, "BED", "RED_BED", "5:64:3", "5:65:3", world.getName(), 1));
+        insertRaw(ownerId, new RawPoint(alias.toUpperCase(Locale.ROOT), "BED", "RED_BED", "5:64:3", "5:65:3",
+                world.getName(), 0));
+        insertRaw(otherOwner, new RawPoint(older, "BED", "BLUE_BED", "1:64:3", "1:65:3", world.getName(), 1));
+
+        try (var sql = observer.createStatement()) {
+            sql.executeUpdate("""
+                    UPDATE player_beds SET bed_name = CASE bed_uuid WHEN '%s' THEN 'Alpha' WHEN '%s' THEN 'aLPHA'
+                        ELSE 'Zulu' END, bed_cooldown = 42, shared_by_name = 'Sharer'
+                    WHERE player_uuid = '%s'
+                    """.formatted(older, newer, ownerId));
+            var before = readRaw(ownerId);
+            var rename = store.renameOwnedPoint(ownerId, older, "§aALPHA");
+            require(rename != null && "Alpha".equals(rename.oldName()) && "§aALPHA".equals(rename.point().getBedName()),
+                    "rename returns the committed name and previous value for audit");
+            var renamed = store.readOwnedPoint(ownerId, older);
+            require("§aALPHA".equals(renamed.getBedName()) && "Sharer".equals(renamed.getSharedByName())
+                            && renamed.getBedCooldown() == 42L && before.equals(readRaw(ownerId)),
+                    "rename preserves stored casing, raw encodings, cooldown, sharing and primary flags");
+            require(store.readOwnedPoint(otherOwner, older).getBedName() == null, "rename is scoped to the owner");
+            for (String rejected : List.of(damaged, alias, older.toLowerCase(Locale.ROOT), UUID.randomUUID().toString())) {
+                require(store.renameOwnedPoint(ownerId, rejected, "Rejected") == null
+                                && !store.setPrimaryPoint(ownerId, rejected),
+                        "damaged, ambiguous, and missing selected rows cannot be edited");
+            }
+            require(before.equals(readRaw(ownerId)), "failed guards leave every ownership row intact");
+
+            sql.executeUpdate("""
+                    CREATE TRIGGER reject_point_edit BEFORE UPDATE OF bed_name ON player_beds
+                    WHEN OLD.player_uuid = '%s' BEGIN SELECT RAISE(IGNORE); END
+                    """.formatted(ownerId));
+            try {
+                try {
+                    store.renameOwnedPoint(ownerId, older, "Rejected");
+                    throw new AssertionError("an ignored name update was reported as a successful rename");
+                } catch (SQLException expected) {
+                    require("§aALPHA".equals(store.readOwnedPoint(ownerId, older).getBedName()),
+                            "an ignored name update preserves the previous name");
+                }
+            } finally {
+                sql.executeUpdate("DROP TRIGGER reject_point_edit");
+            }
+
+            require(older.equals(store.readPrimaryPointId(ownerId)) && !store.readOwnedPoint(ownerId, newer).isPrimary(),
+                    "timeout picks the lowest valid flagged stored ID and clears the extra flag");
+            require(older.equals(store.loadPlayerBeds(ownerId).primaryPointId()),
+                    "display agrees with timeout for multiple flagged points");
+
+            sql.executeUpdate("UPDATE player_beds SET is_primary = 0 WHERE player_uuid = '%s' AND bed_uuid = '%s'"
+                    .formatted(ownerId, older));
+            require(older.equals(store.loadPlayerBeds(ownerId).primaryPointId())
+                            && older.equals(store.readPrimaryPointId(ownerId)),
+                    "fallback breaks case-insensitive sort-key ties by stored ID and precedes a later name");
+            sql.executeUpdate("UPDATE player_beds SET is_primary = 0 WHERE player_uuid = '%s' AND bed_uuid = '%s'"
+                    .formatted(ownerId, older));
+            require(older.equals(store.readPrimaryPointId(ownerId)) && store.readOwnedPoint(ownerId, older).isPrimary(),
+                    "timeout promotes the same fallback when it reads first");
+
+            verifyPrimaryRollback(sql, ownerId, older, newer);
+            require(store.setPrimaryPoint(ownerId, newer) && newer.equals(store.readPrimaryPointId(ownerId))
+                            && !store.readOwnedPoint(ownerId, older).isPrimary(),
+                    "a selected valid point becomes the sole valid primary");
+            require("aLPHA".equals(store.readOwnedPoint(ownerId, newer).getBedName())
+                            && store.readOwnedPoint(ownerId, newer).getBedCooldown() == 42L
+                            && store.readOwnedPoint(otherOwner, older).isPrimary(),
+                    "primary changes preserve other fields and owners");
+            var after = readRaw(ownerId);
+            for (String id : List.of(damaged, alias, alias.toUpperCase(Locale.ROOT), laterName)) {
+                require(before.get(id).equals(after.get(id)), "primary changes preserve untouched rows");
+            }
+        }
+    }
+
+    private void verifyPrimaryRollback(java.sql.Statement sql, UUID ownerId, String previous, String selected)
+            throws SQLException {
+        // The first flag write changes the count of flagged valid points, whichever flag SQLite sees first.
+        sql.executeUpdate("""
+                CREATE TRIGGER reject_second_flag BEFORE UPDATE OF is_primary ON player_beds
+                WHEN OLD.player_uuid = '%s' AND (SELECT count(*) FROM player_beds
+                    WHERE player_uuid = OLD.player_uuid AND bed_uuid IN ('%s', '%s') AND is_primary = 1) != 1
+                BEGIN SELECT RAISE(IGNORE); END
+                """.formatted(ownerId, previous, selected));
+        try {
+            try {
+                store.setPrimaryPoint(ownerId, selected);
+                throw new AssertionError("an incomplete primary switch was reported as successful");
+            } catch (SQLException expected) {
+                require(store.readOwnedPoint(ownerId, previous).isPrimary()
+                                && !store.readOwnedPoint(ownerId, selected).isPrimary(),
+                        "an ignored second flag update rolls back the first");
+            }
+        } finally {
+            sql.executeUpdate("DROP TRIGGER reject_second_flag");
+        }
     }
 
     private void partiallyValidLegacyData(PersistentDataContainer worldData) throws Exception {
@@ -167,11 +279,19 @@ final class SavedPointPersistenceChecks {
         require(store.importLegacyBeds(legacy) == LegacyImportResult.MALFORMED_SOURCE
                         && store.readOwnedPoint(player, valid) == null,
                 "retrying a partial import does not resurrect a point");
-        mixed.getPlayerBedData().put(invalid, point("Repaired legacy point", Material.WHITE_BED, "4:64:6"));
+        mixed.getPlayerBedData().put(invalid, new BedData(BedData.RespawnPointType.ANCHOR, "Repaired legacy anchor",
+                Material.RESPAWN_ANCHOR, "4:64:6", "4:65:6", "world", 0L, false));
         data.set(PluginKeys.beds(), PluginKeys.bedsDataType(), mixed);
-        require(store.importLegacyBeds(legacy) == LegacyImportResult.IMPORTED && hasImportMarker(player)
-                        && store.readOwnedPoint(player, invalid) != null && store.readOwnedPoint(player, valid) == null,
+        require(store.importLegacyBeds(legacy) == LegacyImportResult.IMPORTED && hasImportMarker(player),
+                "repair completes the partial import");
+        BedData repaired = store.readOwnedPoint(player, invalid);
+        require(repaired != null && repaired.isRespawnAnchor() && repaired.isPrimary()
+                        && store.readOwnedPoint(player, valid) == null,
                 "repair imports the remaining point without duplicating previously imported identities");
+        require(store.removePlayerBed(player, invalid) != null
+                        && store.importLegacyBeds(legacy) == LegacyImportResult.ALREADY_IMPORTED
+                        && store.readOwnedPoint(player, invalid) == null,
+                "a completed import still blocks the unchanged legacy save after another removal");
     }
 
     private void coordinateEncodings(World world) throws Exception {

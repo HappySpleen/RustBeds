@@ -5,8 +5,6 @@ import me.happy.rustbeds.gui.AdminBedsMenuHolder;
 import me.happy.rustbeds.gui.BedrockMenus.Delivery;
 import me.happy.rustbeds.gui.MenuItems;
 import me.happy.rustbeds.gui.RespawnMenuHolder;
-import me.happy.rustbeds.models.BedData;
-import me.happy.rustbeds.models.PlayerBedsData;
 import me.happy.rustbeds.utils.AuditLog;
 import me.happy.rustbeds.utils.PluginKeys;
 import org.bukkit.Bukkit;
@@ -33,13 +31,12 @@ import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.inventory.view.AnvilView;
 import org.bukkit.persistence.PersistentDataType;
 
+import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-import static me.happy.rustbeds.utils.PlayerUtils.loadPlayerBedsData;
-import static me.happy.rustbeds.utils.PlayerUtils.savePlayerBedsData;
 import static me.happy.rustbeds.utils.PlayerUtils.sendStorageFailure;
 
 public class BedMenuInputListener implements Listener {
@@ -294,29 +291,19 @@ public class BedMenuInputListener implements Listener {
     }
 
     private static void handlePlayerRenameInput(Player player, RenamePrompt prompt, String input) {
-        PlayerBedsData playerBedsData = loadPlayerBedsData(player);
-        if (playerBedsData == null || playerBedsData.getPlayerBedData() == null) {
-            player.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
-                    "You have not registered this bed!"));
-            RespawnMenuHandler.openManageMenu(player, prompt.returnPage());
-            return;
-        }
-
-        BedData bedData = playerBedsData.getPlayerBedData().get(prompt.bedUuid());
-        if (bedData == null) {
-            player.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
-                    "You have not registered this bed!"));
-            RespawnMenuHandler.openManageMenu(player, prompt.returnPage());
-            return;
-        }
-
-        String oldName = bedData.getBedName();
-        bedData.setBedName(input);
-        if (savePlayerBedsData(player, playerBedsData)) {
-            AuditLog.logPlayerRename(player, prompt.bedUuid(), bedData, oldName, input);
-            player.sendMessage(plugin.renameSuccessMessage(bedData.getRespawnPointType()));
-        } else {
-            sendStorageFailure(player);
+        var store = plugin.getPlayerBedStore();
+        store.importLegacyBeds(player);
+        try {
+            var rename = store.renameOwnedPoint(player.getUniqueId(), prompt.bedUuid(), input);
+            if (rename == null) {
+                player.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
+                        "You have not registered this bed!"));
+            } else {
+                AuditLog.logPlayerRename(player, prompt.bedUuid(), rename.point(), rename.oldName(), input);
+                player.sendMessage(plugin.renameSuccessMessage(rename.point().getRespawnPointType()));
+            }
+        } catch (SQLException exception) {
+            sendStorageFailure(player, exception);
         }
         RespawnMenuHandler.openManageMenu(player, prompt.returnPage());
     }
@@ -326,32 +313,29 @@ public class BedMenuInputListener implements Listener {
             return;
         }
         OfflinePlayer owner = Bukkit.getOfflinePlayer(prompt.ownerId());
-        PlayerBedsData playerBedsData = loadPlayerBedsData(owner);
-        if (playerBedsData == null || playerBedsData.getPlayerBedData() == null) {
-            admin.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
-                    "That player has no registered beds."));
-            AdminBedsMenuHandler.openOwnerMenu(admin, 0);
-            return;
-        }
-
-        BedData bedData = playerBedsData.getPlayerBedData().get(prompt.bedUuid());
-        if (bedData == null) {
-            admin.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
-                    "That player no longer has that bed saved."));
-            AdminBedsMenuHandler.openOwnerBedsMenu(admin, prompt.ownerId(), prompt.returnPage());
-            return;
-        }
-
+        var store = plugin.getPlayerBedStore();
+        store.importLegacyBeds(owner);
         if (!canRename(admin, prompt)) {
             return;
         }
-        String oldName = bedData.getBedName();
-        bedData.setBedName(input);
-        if (savePlayerBedsData(owner, playerBedsData)) {
-            AuditLog.logAdminRename(admin, owner, prompt.bedUuid(), bedData, oldName, input);
-            admin.sendMessage(ChatColor.YELLOW + plugin.renameSuccessMessage(bedData.getRespawnPointType()));
-        } else {
-            sendStorageFailure(admin);
+        try {
+            var rename = store.renameOwnedPoint(prompt.ownerId(), prompt.bedUuid(), input);
+            if (rename == null) {
+                if (store.loadPlayerBeds(prompt.ownerId()) == null) {
+                    admin.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
+                            "That player has no registered beds."));
+                    AdminBedsMenuHandler.openOwnerMenu(admin, 0);
+                } else {
+                    admin.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
+                            "That player no longer has that bed saved."));
+                    AdminBedsMenuHandler.openOwnerBedsMenu(admin, prompt.ownerId(), prompt.returnPage());
+                }
+                return;
+            }
+            AuditLog.logAdminRename(admin, owner, prompt.bedUuid(), rename.point(), rename.oldName(), input);
+            admin.sendMessage(ChatColor.YELLOW + plugin.renameSuccessMessage(rename.point().getRespawnPointType()));
+        } catch (SQLException exception) {
+            sendStorageFailure(admin, exception);
         }
         AdminBedsMenuHandler.openActionMenu(admin, prompt.ownerId(), prompt.returnPage(), prompt.bedUuid());
     }

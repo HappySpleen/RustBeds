@@ -37,7 +37,7 @@ def descriptor_value(descriptor, location, key):
     return next(group for group in value.groups() if group is not None)
 
 
-def verify(jar):
+def verify(jar, check_readme=True):
     pom = ET.parse("pom.xml").getroot()
     version = pom_value(pom, "version")
     paper_dependency = pom_value(
@@ -50,15 +50,16 @@ def verify(jar):
     if not re.fullmatch(r"[1-9]\d*", java):
         raise ValueError(f"Invalid Java compiler release in pom.xml: {java!r}.")
 
-    readme = Path("README.md").read_text(encoding="utf-8")
-    requirements = re.search(r"(?ms)^## Requirements[ \t]*\n(.*?)(?=^## |\Z)", readme)
-    if not requirements:
-        raise ValueError("README.md is missing its Requirements section.")
-    for name, expected in (("Paper", f"`{paper[1]}`"), ("Java", f"`{java}` or newer")):
-        entries = re.findall(rf"(?m)^- {name}\b[ \t]+(.+)$", requirements[1])
-        require_match(
-            f"README.md Requirements entry for {name}", [entry.rstrip() for entry in entries], [expected]
-        )
+    if check_readme:
+        readme = Path("README.md").read_text(encoding="utf-8")
+        requirements = re.search(r"(?ms)^## Requirements[ \t]*\n(.*?)(?=^## |\Z)", readme)
+        if not requirements:
+            raise ValueError("README.md is missing its Requirements section.")
+        for name, expected in (("Paper", f"`{paper[1]}`"), ("Java", f"`{java}` or newer")):
+            entries = re.findall(rf"(?m)^- {name}\b[ \t]+(.+)$", requirements[1])
+            require_match(
+                f"README.md Requirements entry for {name}", [entry.rstrip() for entry in entries], [expected]
+            )
 
     source = SOURCE_DESCRIPTOR.read_text(encoding="utf-8")
     source_api = descriptor_value(source, SOURCE_DESCRIPTOR, "api-version")
@@ -84,9 +85,9 @@ def verify(jar):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("Usage: check-release-requirements.py <release-jar>")
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--historical"):
+        raise SystemExit("Usage: check-release-requirements.py <release-jar> [--historical]")
     try:
-        verify(Path(sys.argv[1]))
+        verify(Path(sys.argv[1]), check_readme=len(sys.argv) == 2)
     except (BadZipFile, ET.ParseError, KeyError, OSError, ValueError) as error:
         raise SystemExit(f"Release requirements check failed: {error}") from None

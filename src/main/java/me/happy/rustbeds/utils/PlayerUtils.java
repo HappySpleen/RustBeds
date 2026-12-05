@@ -17,7 +17,10 @@ import org.bukkit.util.Vector;
 
 import java.sql.SQLException;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -186,11 +189,7 @@ public class PlayerUtils {
             return null;
         }
 
-        PlayerBedsData playerBedsData = plugin.getPlayerBedStore().loadPlayerBeds(playerId);
-        if (playerBedsData != null && playerBedsData.normalizePrimarySelection()) {
-            plugin.getPlayerBedStore().savePlayerBeds(playerId, playerBedsData);
-        }
-        return playerBedsData;
+        return plugin.getPlayerBedStore().loadPlayerBeds(playerId);
     }
 
     public static boolean savePlayerBedsData(Player p, PlayerBedsData playerBedsData) {
@@ -305,6 +304,29 @@ public class PlayerUtils {
         return Comparator.comparing((OfflinePlayer player) -> !isOnlinePlayer(player))
                 .thenComparing(PlayerUtils::getOfflinePlayerName, String.CASE_INSENSITIVE_ORDER)
                 .thenComparing(player -> player == null ? "" : player.getUniqueId().toString());
+    }
+
+    public static List<OfflinePlayer> getKnownPlayerTargets(UUID sourceId, String pointId) throws SQLException {
+        Set<UUID> existingOwners = plugin.getPlayerBedStore().getOwners(pointId);
+        Map<UUID, OfflinePlayer> knownPlayers = new HashMap<>();
+        var server = plugin.getServer();
+        server.getOnlinePlayers().forEach(player -> knownPlayers.put(player.getUniqueId(), player));
+        for (OfflinePlayer player : server.getOfflinePlayers()) {
+            if (player != null) {
+                knownPlayers.put(player.getUniqueId(), player);
+            }
+        }
+
+        record Target(OfflinePlayer player, boolean online, String name, UUID id) {}
+        return knownPlayers.entrySet().stream()
+                .filter(entry -> !entry.getKey().equals(sourceId) && !existingOwners.contains(entry.getKey()))
+                .map(entry -> new Target(entry.getValue(), isOnlinePlayer(entry.getValue()),
+                        getOfflinePlayerName(entry.getValue()), entry.getKey()))
+                .sorted(Comparator.comparing((Target target) -> !target.online())
+                        .thenComparing(Target::name, String.CASE_INSENSITIVE_ORDER)
+                        .thenComparing(target -> target.id().toString()))
+                .map(Target::player)
+                .toList();
     }
 
     public static boolean isOnlinePlayer(OfflinePlayer player) {

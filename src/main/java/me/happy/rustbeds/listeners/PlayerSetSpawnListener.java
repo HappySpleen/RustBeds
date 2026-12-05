@@ -21,7 +21,9 @@ public class PlayerSetSpawnListener implements Listener {
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onPlayerSpawnChange(PlayerSpawnChangeEvent event) {
-        // Paper calls this event before PlayerSetSpawnEvent.
+        // Paper dispatches the legacy event before PlayerSetSpawnEvent and copies its cancellation.
+        // Cancelling only the supported event would expose a live BED proposal to legacy listeners
+        // that ignore cancelled events. Bed-enter protection and registration run separately.
         if (event.getCause() == PlayerSpawnChangeEvent.Cause.BED
                 && plugin.isWorldEnabled(event.getPlayer().getWorld().getName())) {
             event.setCancelled(true);

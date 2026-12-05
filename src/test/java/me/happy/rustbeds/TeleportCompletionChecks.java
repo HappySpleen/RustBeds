@@ -49,7 +49,7 @@ final class TeleportCompletionChecks {
     private final World world;
     private final UUID playerId = UUID.randomUUID();
     private final PersistentDataContainer data;
-    private final Player player;
+    private Player player;
     private final Location defaultSpawn;
     private final String defaultRecord;
     private final Location bedSpawn;
@@ -67,6 +67,7 @@ final class TeleportCompletionChecks {
     private long cooldownBeforeObstruction;
     private int previousHorizontalRadius;
     private double previousVerticalRadius;
+    private long delayAfterStep = 3L;
     private Runnable restoreTransport = () -> {};
 
     private TeleportCompletionChecks(JavaPlugin probe, RustBeds plugin, World world) throws Exception {
@@ -125,7 +126,9 @@ final class TeleportCompletionChecks {
                     checks::verifyDefaultFailure, checks::recoverAfterDefaultFailure, checks::verifyDelayedRecovery,
                     checks::delayedBedSuccess, checks::completeBedSuccess,
                     checks::delayedAnchorSuccess, checks::replaceAnchorBeforeArrival, checks::verifyMatchingAnchorCharge,
+                    checks::startUnansweredDefault, checks::verifyUnansweredDefault,
                     checks::disconnectDuringDefault, checks::rejoinWithOldAttempt, checks::verifyRejoinedArrival,
+                    checks::exceptionalSelectedMove, checks::failExceptionally, checks::verifyExceptionRecovery,
                     checks::obstructBedAfterSelection, checks::verifyDispatchRevalidation));
             checks.runStep(steps, finish);
         } catch (Exception | AssertionError | LinkageError failure) {
@@ -143,7 +146,8 @@ final class TeleportCompletionChecks {
                 return;
             }
             next.run();
-            Bukkit.getScheduler().runTaskLater(probe, () -> runStep(steps, finish), 3L);
+            Bukkit.getScheduler().runTaskLater(probe, () -> runStep(steps, finish), delayAfterStep);
+            delayAfterStep = 3L;
         } catch (Exception | AssertionError | LinkageError failure) {
             restoreTransport.run();
             finish.accept(failure);
@@ -274,12 +278,28 @@ final class TeleportCompletionChecks {
         join();
     }
 
+    private void startUnansweredDefault() {
+        pendingRespawn();
+        join();
+        delayAfterStep = 105L;
+    }
+
+    private void verifyUnansweredDefault() {
+        var unanswered = inFlight;
+        require(unanswered != null && pending() && spawnCommands == 3, "missing Multiverse callback kept recovery pending");
+        RespawnMenuHandler.openCommandMenu(player);
+        require(inFlight == unanswered, "unanswered Multiverse move blocked a competing default move");
+        complete(false);
+        require(pending() && spawnCommands == 3, "late Multiverse failure left the pending spawn retryable");
+    }
+
     private void rejoinWithOldAttempt() {
         require(inFlight != null && pending(), "default teleport awaiting completion at disconnect");
         var oldAttempt = inFlight;
         inFlight = null;
         online = false;
         new RespawnMenuHandler(plugin).onQuit(new PlayerQuitEvent(player, (Component) null, PlayerQuitEvent.QuitReason.DISCONNECTED));
+        player = makePlayer();
         online = true;
         join();
         oldAttempt.complete(true);
@@ -290,6 +310,25 @@ final class TeleportCompletionChecks {
         require(inFlight != null && defaultSpawn.equals(requested), "rejoin retried the original default");
         complete(true);
         require(!pending() && spawnCommands == 4, "current connection completed recovery");
+    }
+
+    private void exceptionalSelectedMove() throws Exception {
+        pendingRespawn();
+        select(BedsUtils.getRespawnPointUuid(anchor));
+    }
+
+    private void failExceptionally() {
+        require(inFlight != null && pending() && charges() == 2, "exception probe reached the anchor provider");
+        var attempt = inFlight;
+        inFlight = null;
+        attempt.completeExceptionally(new IllegalStateException("Injected Multiverse transport failure"));
+    }
+
+    private void verifyExceptionRecovery() {
+        require(inFlight != null && defaultSpawn.equals(requested) && pending() && charges() == 2,
+                "terminal Multiverse exception permitted the default move and preserved anchor charges");
+        complete(true);
+        require(!pending() && spawnCommands == 5, "exception recovery confirmed the default destination once");
     }
 
     private void obstructBedAfterSelection() throws Exception {
@@ -311,7 +350,7 @@ final class TeleportCompletionChecks {
     }
 
     private void verifyDispatchRevalidation() throws Exception {
-        require(!pending() && spawnCommands == 5 && defaultSpawn.equals(playerLocation),
+        require(!pending() && spawnCommands == 6 && defaultSpawn.equals(playerLocation),
                 "final teleport revalidated the obstruction and used the original default spawn");
         require(cooldown() == cooldownBeforeObstruction, "obstruction did not consume a new cooldown");
         bedSpawn.clone().add(0, 1, 0).getBlock().setType(Material.AIR, false);
@@ -320,6 +359,7 @@ final class TeleportCompletionChecks {
     }
 
     private Player makePlayer() {
+        boolean[] connected = {true};
         var top = Bukkit.createInventory(null, 9);
         var view = Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {InventoryView.class},
                 (proxy, method, args) -> method.getName().equals("getTopInventory") ? top : null);
@@ -327,7 +367,10 @@ final class TeleportCompletionChecks {
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getUniqueId" -> playerId;
                     case "getName" -> "TeleportProbe";
-                    case "isOnline", "isConnected" -> online;
+                    case "isOnline", "isConnected" -> {
+                        connected[0] &= online;
+                        yield connected[0];
+                    }
                     case "getWorld" -> world;
                     case "getLocation" -> playerLocation.clone();
                     case "getPersistentDataContainer" -> data;

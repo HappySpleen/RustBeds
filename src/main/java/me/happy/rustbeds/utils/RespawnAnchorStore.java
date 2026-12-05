@@ -46,9 +46,13 @@ public class RespawnAnchorStore implements AutoCloseable {
     }
 
     static String readAnchorUuid(Connection db, Location location) throws SQLException {
+        return readAnchorUuid(db, toLocationKey(location));
+    }
+
+    static String readAnchorUuid(Connection db, String locationKey) throws SQLException {
         String sql = "SELECT anchor_uuid FROM respawn_anchors WHERE location_key = ?";
         try (PreparedStatement statement = db.prepareStatement(sql)) {
-            statement.setString(1, toLocationKey(location));
+            statement.setString(1, locationKey);
             try (ResultSet resultSet = statement.executeQuery()) {
                 return resultSet.next() ? resultSet.getString("anchor_uuid") : null;
             }

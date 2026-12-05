@@ -1,6 +1,7 @@
 package me.happy.rustbeds.listeners;
 
 import me.happy.rustbeds.RustBeds;
+import me.happy.rustbeds.utils.PlayerBedStore;
 import me.happy.rustbeds.utils.PlayerBedStore.PendingMessage;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
@@ -50,9 +51,12 @@ public class PlayerJoinListener implements Listener {
             return;
         }
 
-        UUID playerId = player.getUniqueId();
         var store = plugin.getPlayerBedStore();
-        List<PendingMessage> pendingMessages = store.readPendingMessages(playerId);
+        deliverPendingMessages(store, player, store.readPendingMessages(player.getUniqueId()));
+    }
+
+    static void deliverPendingMessages(PlayerBedStore store, Player player, List<PendingMessage> pendingMessages) {
+        UUID playerId = player.getUniqueId();
         List<Long> sentIds = new ArrayList<>();
         try {
             for (PendingMessage message : pendingMessages) {

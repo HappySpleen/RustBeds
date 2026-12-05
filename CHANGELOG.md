@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.11.4] - 2026-12-05
+
+Requires **Paper 26.3** and **Java 25 or newer**.
+
+### Fixed
+- Bedrock menu buttons use the client's text colors so subtitles stay readable before hover.
+- The Java and Bedrock /beds management menus check existing chunks on the visible page to show current bed colors and anchor charges across worlds. Java shows charges as the item count, and Bedrock shows the charge count alongside the matching anchor texture.
+- Partial language files keep their translated messages and use the bundled English text for missing or blank entries.
+- Audit log retention runs hourly while the server is up. Audit file appends run off the server thread in order, with warnings if writes fail or the queue drops entries.
+- Staff owner pages inspect live status only for the points on the displayed page. Opening lists, actions, or details leaves unloaded chunks alone.
+- Java and Bedrock can select actions for saved points in unloaded chunks. Actions that require the physical point ask Paper to load existing terrain for the selected point before rechecking it. Rename and remove use saved ownership. Previews show textures and anchor charges only after live verification.
+- Respawn teleports that stop responding keep the saved recovery destination and tell the player how to recover. RustBeds waits for the outstanding move to finish before trying another teleport on that connection.
+- Staff teleport results keep their original attribution and return to the action menu only from the originating Java screen or Bedrock selection.
+- Observed bed and respawn anchor destruction or replacement blocks use of the old identity until cleanup can finish. Cleanup resumes after a restart and preserves any fresh binding at the same position.
+- Destruction notices are saved with removal of the old ownership, registry binding, and invitations. Connected players receive their notice after the removal commits.
+- Renaming a respawn point updates its name in place, and making a point primary updates only the flags that change. Menus and respawn timeouts choose the same primary when saved flags are missing or duplicated.
+- Settings reloads no longer scan offline player saves. Startup checks for legacy ownership until a full pass succeeds. Pending removals check the named players and prevent restored saves from bringing removed points back.
+- SQLite backups use shorter temporary filenames on Windows. If SQLite still cannot open a path, the backup log identifies the path and backup phase.
+- Stable releases verify the tag and uploaded asset checksums before publishing. Reruns verify published assets without replacing them.
+
+### Changed
+- Java respawn and management lists update only slots whose contents changed. Opening a fresh page starts a new refresh interval.
+- Staff owner pages count valid saved points in one read for the visible players. Staff grants and player sharing use the same recipient lookup, and Bedrock request lists load point details when a request is opened.
+- Paper teleports to unloaded destination chunks use asynchronous chunk loading.
+- SQLite indexes speed up loading queued notices, clearing expired invitations, and removing invitations for destroyed respawn points.
+- Simplified the README into a short project overview, Wiki index, roadmap placeholder, and MultipleBedSpawn credit.
+- Documented the Paper 26.3 and Java 25 requirements, highlighted the first-conversion upgrade steps, and aligned the Wiki installation and build prerequisites.
+- Updated the bug report template to request exact RustBeds, Paper, and Java versions, relevant logs, and optional client and teleport provider details. Bug reports have no default assignee.
+- Documented the opt-in Paper gameplay preflight and made its runner verify the selected RustBeds JAR, use an isolated temporary directory, and report each required result and failure.
+- Added a Paper preflight check for bed and anchor spawn-event ordering, protection, duplicate registrations, and notifications. Retained early bed-spawn cancellation for Paper 26.3 compatibility.
+
 ## [1.11.3] - 2026-12-04
 
 Requires **Paper 26.3** and **Java 25 or newer**.

@@ -1,13 +1,18 @@
 package me.happy.rustbeds;
 
+import io.papermc.paper.event.server.AsyncServerDataFixerRemoveBlockEntityEvent;
+import io.papermc.paper.math.Position;
 import me.happy.rustbeds.listeners.AdminBedsMenuHandler;
+import me.happy.rustbeds.listeners.LegacyBedMigrationListener;
 import me.happy.rustbeds.listeners.RespawnMenuHandler;
 import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.PlayerBedsData;
 import me.happy.rustbeds.models.ShareInvite;
 import me.happy.rustbeds.utils.BedsUtils;
+import me.happy.rustbeds.utils.PluginKeys;
 import me.happy.rustbeds.utils.PlayerBedStore;
 import me.happy.rustbeds.utils.PlayerBedStore.OwnershipStatus;
+import net.kyori.adventure.key.Key;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
@@ -15,6 +20,7 @@ import org.bukkit.OfflinePlayer;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
+import org.bukkit.persistence.PersistentDataType;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -25,6 +31,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 
@@ -49,13 +56,86 @@ final class OwnershipTransactionChecks {
         try (Connection db = DriverManager.getConnection("jdbc:sqlite:"
                 + plugin.getDataFolder().toPath().resolve("respawn-points.db"))) {
             var checks = new OwnershipTransactionChecks(plugin, db, world);
+            checks.pendingIndexesSurviveUpgrade();
             checks.playerTransferRollsBackAndRetries();
             checks.shareEligibilityChanges();
             checks.adminGrantRollsBackAndRetries();
             checks.removalRollsBackAndRetries(RegistrationQuotaProbe.placeBed(world, 24), "bed_blocks");
             checks.removalRollsBackAndRetries(RegistrationQuotaProbe.placeAnchor(world, 28), "respawn_anchors");
+            checks.destructionRollsBackAndReplays(RegistrationQuotaProbe.placeBed(world, 56), false);
+            checks.destructionRollsBackAndReplays(RegistrationQuotaProbe.placeAnchor(world, 60), true);
+            checks.legacyBedBindingConflicts();
             checks.ownerReadsDistinguishErrors();
             checks.failedSaveReportsFailure();
+        }
+    }
+
+    private void pendingIndexesSurviveUpgrade() throws Exception {
+        List<String> indexes = List.of("idx_pending_messages_player_uuid", "idx_pending_share_invites_expires_at",
+                "idx_pending_share_invites_bed_uuid_nocase");
+        requirePendingIndexes(indexes);
+        for (String index : indexes) {
+            execute("DROP INDEX " + index);
+        }
+
+        UUID owner = UUID.randomUUID();
+        UUID target = UUID.randomUUID();
+        require(store.queuePendingMessage(owner, "Duplicate notice"), "seed first pre-upgrade notice");
+        require(store.queuePendingMessage(target, "Other owner"), "seed interleaved notice");
+        require(store.queuePendingMessage(owner, "Duplicate notice"), "seed second pre-upgrade notice");
+        var notices = store.readPendingMessages(owner);
+        var otherNotices = store.readPendingMessages(target);
+        require(notices.size() == 2 && notices.getFirst().id() < otherNotices.getFirst().id()
+                        && otherNotices.getFirst().id() < notices.getLast().id(),
+                "pre-upgrade notices have ascending distinct row IDs");
+
+        String point = "abcdef00-0000-4000-8000-000000000001";
+        ShareInvite active = invite(owner, target, point, false);
+        ShareInvite legacyCase = invite(owner, target, point.toUpperCase(Locale.ROOT), false);
+        ShareInvite expired = createInvite(owner, target, UUID.randomUUID().toString(), false, 0L);
+
+        for (int initialization = 0; initialization < 2; initialization++) {
+            store.reload();
+            requirePendingIndexes(indexes);
+            require(store.readPendingMessages(owner).equals(notices)
+                            && store.readPendingMessages(target).equals(otherNotices),
+                    "initialization preserves notice IDs, duplicates, owner and order");
+            require(active.equals(store.getShareInvite(active.inviteId()))
+                            && legacyCase.equals(store.getShareInvite(legacyCase.inviteId())),
+                    "initialization preserves both spellings of a point under existing invite uniqueness");
+            require(store.getShareInvite(expired.inviteId()) == null
+                            && store.getPendingShareInvites(target).size() == 2,
+                    "expired invitations remain hidden after initialization");
+        }
+
+        expectSqlFailure(() -> execute("INSERT INTO pending_share_invites "
+                + "SELECT '" + UUID.randomUUID() + "', sender_uuid, sender_name, target_uuid, target_name, bed_uuid, "
+                + "transfer_ownership, created_at, expires_at FROM pending_share_invites WHERE invite_uuid = '"
+                + active.inviteId() + "'"));
+        require(store.acknowledgePendingMessages(owner, List.of(notices.getFirst().id(), otherNotices.getFirst().id()))
+                        && store.readPendingMessages(owner).equals(List.of(notices.getLast()))
+                        && store.readPendingMessages(target).equals(otherNotices),
+                "row-ID acknowledgement removes only the selected owner's matching notice");
+
+        invite(owner, target, UUID.randomUUID().toString(), false);
+        try (var statement = db.prepareStatement("SELECT COUNT(*) FROM pending_share_invites WHERE target_uuid = ?")) {
+            statement.setString(1, target.toString());
+            try (var rows = statement.executeQuery()) {
+                require(rows.next() && rows.getInt(1) == 3 && store.getPendingShareInvites(target).size() == 3,
+                        "creating an invitation purges the expired row and keeps active invitations");
+            }
+        }
+    }
+
+    private void requirePendingIndexes(List<String> indexes) throws SQLException {
+        try (var statement = db.prepareStatement(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name IN (?, ?, ?)")) {
+            for (int i = 0; i < indexes.size(); i++) {
+                statement.setString(i + 1, indexes.get(i));
+            }
+            try (var rows = statement.executeQuery()) {
+                require(rows.next() && rows.getInt(1) == indexes.size(), "initialization installs the pending queue indexes");
+            }
         }
     }
 
@@ -310,6 +390,106 @@ final class OwnershipTransactionChecks {
         require(!store.hasAnyKnownOwner(uuid), "owner reads recover after a database error");
     }
 
+    private void destructionRollsBackAndReplays(Block block, boolean anchor) throws Exception {
+        String oldId = registerPhysical(block);
+        String legacyId = oldId.toUpperCase(Locale.ROOT);
+        UUID owner = UUID.randomUUID();
+        UUID coOwner = UUID.randomUUID();
+        UUID target = UUID.randomUUID();
+        String fallback = UUID.randomUUID().toString();
+        seed(owner, block, legacyId, fallback);
+        seed(coOwner, block, oldId);
+        ShareInvite oldInvite = invite(owner, target, legacyId, false);
+        var captured = store.captureDestroyedPoint(block, anchor);
+        require(captured != null && oldId.equals(captured.uuid()), "destruction captured the physical UUID");
+        store.recordDestroyedPoints(List.of(captured));
+
+        String registry = anchor ? "respawn_anchors" : "bed_blocks";
+        for (String write : List.of("DELETE ON " + registry, "DELETE ON pending_share_invites",
+                "INSERT ON pending_messages WHEN NEW.player_uuid = '" + coOwner + "'")) {
+            withFailedWrite(write, () -> {
+                require(store.retryDestroyedPoints().isEmpty(), "failed destruction returns no committed notices");
+                require(store.readOwnedPoint(owner, legacyId) != null && store.readOwnedPoint(coOwner, oldId) != null,
+                        "failed destruction preserves both owners and their stored IDs");
+                require(store.readOwnedPoint(owner, legacyId).isPrimary(), "failed destruction rolls back primary change");
+                require(store.getShareInvite(oldInvite.inviteId()) != null, "failed destruction keeps the invite");
+                require(store.readPendingMessages(owner).isEmpty() && store.readPendingMessages(coOwner).isEmpty(),
+                        "failed destruction rolls back every notice");
+                require(BedsUtils.verifyRespawnPoint(store.readOwnedPoint(owner, legacyId), legacyId)
+                        == BedsUtils.Presence.UNVERIFIABLE, "the same-shaped block cannot prove the old binding");
+                require(store.acceptShareInvite(oldInvite, target, "Owner", 53).status()
+                        == OwnershipStatus.POINT_UNVERIFIABLE, "an invite cannot use a binding awaiting destruction");
+                require(store.grantRespawnPoint(owner, target, legacyId, plugin.getConfig().getBoolean("exclusive-bed"))
+                        .status() == OwnershipStatus.POINT_UNVERIFIABLE, "staff cannot grant the uncertain binding");
+            });
+        }
+
+        Path journal = plugin.getDataFolder().toPath().resolve("destroyed-points.pending");
+        byte[] beforeCommit = Files.readAllBytes(journal);
+        String freshId = UUID.randomUUID().toString();
+        UUID freshOwner = UUID.randomUUID();
+        String column = anchor ? "anchor_uuid" : "bed_uuid";
+        try (var statement = db.prepareStatement("UPDATE " + registry + " SET " + column + " = ? WHERE " + column + " = ?")) {
+            statement.setString(1, freshId);
+            statement.setString(2, oldId);
+            require(statement.executeUpdate() == 1, "fixture installed a fresh binding before the old retry");
+        }
+        seed(freshOwner, block, freshId);
+        ShareInvite freshInvite = invite(freshOwner, target, freshId, false);
+        require(freshId.equals(BedsUtils.getRespawnPointUuid(block)), "a captured old ID does not hide the fresh binding");
+
+        try (var reopened = new PlayerBedStore(plugin)) {
+            var committed = reopened.retryDestroyedPoints();
+            require(committed.keySet().equals(Set.of(owner, coOwner)), "reopened store retries both old owners");
+            require(committed.get(owner).equals(reopened.readPendingMessages(owner))
+                            && committed.get(coOwner).equals(reopened.readPendingMessages(coOwner)),
+                    "the committed notices retain the stored IDs");
+            require(reopened.readOwnedPoint(owner, fallback).isPrimary(), "successful destruction promotes the fallback");
+            require(reopened.getShareInvite(oldInvite.inviteId()) == null, "mixed-case invite was removed");
+        }
+        requireOwners(oldId);
+        require(store.readOwnedPoint(owner, legacyId) == null, "legacy ownership was removed with its stored casing");
+        require(store.retryDestroyedPoints().isEmpty(), "retry from the original store adds no notices");
+        require(freshId.equals(BedsUtils.getRespawnPointUuid(block)) && store.readOwnedPoint(freshOwner, freshId) != null
+                && store.getShareInvite(freshInvite.inviteId()) != null, "retry leaves the new registry, owner and invite intact");
+
+        var notices = store.readPendingMessages(owner);
+        Files.write(journal, beforeCommit);
+        try (var reopened = new PlayerBedStore(plugin)) {
+            require(reopened.retryDestroyedPoints().isEmpty(), "replay after commit produces no new notice");
+            require(reopened.readPendingMessages(owner).equals(notices), "replay preserves existing notice IDs");
+        }
+        require(freshId.equals(BedsUtils.getRespawnPointUuid(block)), "post-commit replay cannot remove the new UUID");
+    }
+
+    private void legacyBedBindingConflicts() throws Exception {
+        Block head = RegistrationQuotaProbe.placeBed(world, 64);
+        Block other = RegistrationQuotaProbe.placeBed(world, 68);
+        String id = UUID.randomUUID().toString().toUpperCase(Locale.ROOT);
+        var migration = new LegacyBedMigrationListener(plugin.getBedBlockStore());
+        migration.onBlockEntityRemoval(legacyBedEvent(head, id));
+        migration.onBlockEntityRemoval(legacyBedEvent(head, id.toLowerCase(Locale.ROOT)));
+        require(id.equals(BedsUtils.getRespawnPointUuid(head)), "idempotent PDC replay preserves stored casing");
+        for (var conflict : List.of(head, other)) {
+            String duplicate = conflict.equals(head) ? UUID.randomUUID().toString() : id;
+            try {
+                migration.onBlockEntityRemoval(legacyBedEvent(conflict, duplicate));
+                throw new AssertionError("A contradictory legacy bed binding was silently ignored");
+            } catch (IllegalStateException expected) {
+                require(expected.getCause() instanceof SQLException, "the registry reports a conflicting insert");
+            }
+        }
+        require(id.equals(BedsUtils.getRespawnPointUuid(head)) && BedsUtils.getRespawnPointUuid(other) == null,
+                "legacy conflicts leave the original registry unchanged");
+    }
+
+    private AsyncServerDataFixerRemoveBlockEntityEvent legacyBedEvent(Block head, String id) {
+        var data = world.getPersistentDataContainer().getAdapterContext().newPersistentDataContainer();
+        data.set(PluginKeys.uuid(), PersistentDataType.STRING, id);
+        return new AsyncServerDataFixerRemoveBlockEntityEvent(world.key(), Key.key("minecraft:bed"),
+                Position.block(head.getX(), head.getY(), head.getZ()), data);
+    }
+
     private void failedSaveReportsFailure() throws Exception {
         Block bed = RegistrationQuotaProbe.placeBed(world, 32);
         UUID owner = UUID.randomUUID();
@@ -375,6 +555,7 @@ final class OwnershipTransactionChecks {
     }
 
     private boolean auditContains(String uuid) throws Exception {
+        AuditLogChecks.awaitWrites();
         Path directory = plugin.getDataFolder().toPath().resolve("Logs");
         if (!Files.isDirectory(directory)) {
             return false;
@@ -395,6 +576,8 @@ final class OwnershipTransactionChecks {
                 new Class<?>[] {Player.class}, (proxy, method, args) -> switch (method.getName()) {
                     case "getUniqueId" -> uuid;
                     case "getName" -> "OwnershipProbe";
+                    case "getWorld" -> world;
+                    case "isConnected" -> true;
                     case "getPlayer" -> proxy;
                     case "getEffectivePermissions" -> Set.of();
                     case "getPersistentDataContainer" -> data;

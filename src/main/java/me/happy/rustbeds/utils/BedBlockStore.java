@@ -53,7 +53,13 @@ public final class BedBlockStore implements AutoCloseable {
     // persist before conversion finishes, and never access the world under the database lock.
     public synchronized void bind(Key world, int x, int y, int z, String uuid) {
         try {
-            insert(connection, world, x, y, z, uuid);
+            if (insert(connection, world, x, y, z, uuid) == 0) {
+                String saved = readUuid(connection, world.asString(), x, y, z);
+                if (!uuid.equalsIgnoreCase(saved)) {
+                    throw new SQLException("Legacy bed mapping conflicts at " + x + "," + y + "," + z
+                            + " (position currently bound to " + saved + ")");
+                }
+            }
         } catch (SQLException exception) {
             throw new IllegalStateException("Could not store bed UUID " + uuid + " in " + world, exception);
         }
@@ -64,25 +70,33 @@ public final class BedBlockStore implements AutoCloseable {
                 INSERT INTO bed_blocks (world_key, x, y, z, bed_uuid) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT DO NOTHING
                 """)) {
-            setPosition(statement, world, x, y, z);
+            setPosition(statement, world.asString(), x, y, z);
             statement.setString(5, uuid);
             return statement.executeUpdate();
         }
     }
 
     static String readUuid(Connection db, Block bedHead) throws SQLException {
+        return readUuid(db, RespawnPointPosition.of(bedHead, false));
+    }
+
+    static String readUuid(Connection db, RespawnPointPosition position) throws SQLException {
+        return readUuid(db, position.world(), position.x(), position.y(), position.z());
+    }
+
+    private static String readUuid(Connection db, String world, int x, int y, int z) throws SQLException {
         try (PreparedStatement statement = db.prepareStatement("""
                 SELECT bed_uuid FROM bed_blocks WHERE world_key = ? AND x = ? AND y = ? AND z = ?
                 """)) {
-            setPosition(statement, bedHead.getWorld().key(), bedHead.getX(), bedHead.getY(), bedHead.getZ());
+            setPosition(statement, world, x, y, z);
             try (var rows = statement.executeQuery()) {
                 return rows.next() ? rows.getString(1) : null;
             }
         }
     }
 
-    private static void setPosition(PreparedStatement statement, Key world, int x, int y, int z) throws SQLException {
-        statement.setString(1, world.asString());
+    private static void setPosition(PreparedStatement statement, String world, int x, int y, int z) throws SQLException {
+        statement.setString(1, world);
         statement.setInt(2, x);
         statement.setInt(3, y);
         statement.setInt(4, z);

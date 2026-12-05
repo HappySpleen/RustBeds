@@ -19,6 +19,8 @@ import me.happy.rustbeds.utils.PlayerBedStore.OwnershipChange;
 import me.happy.rustbeds.utils.PlayerBedStore.OwnershipStatus;
 import me.happy.rustbeds.utils.PlayerUtils;
 import me.happy.rustbeds.utils.PluginKeys;
+import me.happy.rustbeds.utils.TeleportUtils;
+import me.happy.rustbeds.utils.TeleportUtils.Outcome;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.event.HoverEvent;
@@ -51,15 +53,16 @@ import org.bukkit.scheduler.BukkitTask;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import java.util.function.Supplier;
@@ -72,15 +75,15 @@ import static me.happy.rustbeds.gui.MenuItems.fillInventory;
 import static me.happy.rustbeds.utils.BedsUtils.consumeRespawnAnchorCharge;
 import static me.happy.rustbeds.utils.BedsUtils.getMaxNumberOfBeds;
 import static me.happy.rustbeds.utils.BedsUtils.inspectLoadedRespawnPoint;
-import static me.happy.rustbeds.utils.BedsUtils.inspectRespawnPoint;
+import static me.happy.rustbeds.utils.BedsUtils.releasePointChunkHolds;
 import static me.happy.rustbeds.utils.BedsUtils.removePlayerBed;
+import static me.happy.rustbeds.utils.BedsUtils.waitForPointPresence;
 import static me.happy.rustbeds.utils.PlayerUtils.getOfflinePlayerName;
 import static me.happy.rustbeds.utils.PlayerUtils.getRespawnWorldName;
 import static me.happy.rustbeds.utils.PlayerUtils.isKnownPlayer;
 import static me.happy.rustbeds.utils.PlayerUtils.loadPlayerBedsData;
 import static me.happy.rustbeds.utils.PlayerUtils.readPendingSpawn;
 import static me.happy.rustbeds.utils.PlayerUtils.sendLegacyImportFailure;
-import static me.happy.rustbeds.utils.PlayerUtils.savePlayerBedsData;
 import static me.happy.rustbeds.utils.PlayerUtils.sendStorageFailure;
 import static me.happy.rustbeds.utils.PlayerUtils.setPropPlayer;
 import static me.happy.rustbeds.utils.PlayerUtils.undoPropPlayer;
@@ -126,11 +129,13 @@ public class RespawnMenuHandler implements Listener {
 
     public static void openCommandMenu(Player player) {
         BedMenuSession session = ACTIVE_SESSIONS.get(player.getUniqueId());
-        if (session != null && session.getMode() == SessionMode.RESPAWN) {
+        if (session != null && session.player == player && session.getMode() == SessionMode.RESPAWN) {
             if (session.respawnPhase == RespawnPhase.CHOOSING) {
                 session.scheduleTransition(0L, () -> showListMenu(player, session.getListPage()));
             } else if (session.respawnPhase == RespawnPhase.RECOVERY) {
                 recoverPendingRespawn(player);
+            } else if (session.respawnPhase == RespawnPhase.TELEPORTING) {
+                sendRespawnTeleportPending(player);
             }
             return;
         }
@@ -158,7 +163,7 @@ public class RespawnMenuHandler implements Listener {
 
     static void discardRespawnSession(Player player) {
         BedMenuSession session = ACTIVE_SESSIONS.get(player.getUniqueId());
-        if (session != null && session.getMode() == SessionMode.RESPAWN) {
+        if (session != null && session.player == player && session.getMode() == SessionMode.RESPAWN) {
             cancelSession(player.getUniqueId());
         }
     }
@@ -241,7 +246,9 @@ public class RespawnMenuHandler implements Listener {
             }
             if (bedrock) {
                 // Flush the post-respawn position through Geyser before sending the form.
-                player.teleport(postRespawnLocation);
+                if (!TeleportUtils.isInFlight(player)) {
+                    player.teleport(postRespawnLocation);
+                }
                 session.scheduleTransition(2L, () -> showInitialRespawnMenu(session));
             } else {
                 showInitialRespawnMenu(session);
@@ -257,6 +264,11 @@ public class RespawnMenuHandler implements Listener {
             return;
         }
 
+        if (!stillAtSkyLocation(event.getFrom(), session.skyLocation)) {
+            // A provider can move the player before it delivers its result.
+            releaseRespawnProtectionIfSafe(session);
+            return;
+        }
         Location heldLocation = session.skyLocation.clone();
         heldLocation.setYaw(event.getTo().getYaw());
         heldLocation.setPitch(event.getTo().getPitch());
@@ -364,6 +376,8 @@ public class RespawnMenuHandler implements Listener {
     private static void selectMenuSlot(Player player, RespawnMenuHolder holder, Selection selection) {
         int slot = selection.slot();
         String rowId = selection.rowId();
+        BedMenuSession session = ACTIVE_SESSIONS.get(player.getUniqueId());
+        session.selection++;
         switch (holder.getViewType()) {
             case RESPAWN_LIST -> handleRespawnListClick(player, slot, rowId, holder);
             case MANAGE_LIST -> handleManageListClick(player, slot, rowId, holder);
@@ -413,6 +427,11 @@ public class RespawnMenuHandler implements Listener {
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
+        TeleportUtils.forget(player);
+        BedMenuSession session = ACTIVE_SESSIONS.get(player.getUniqueId());
+        if (session != null && session.player != player) {
+            return;
+        }
         cancelSession(player.getUniqueId());
         undoPropPlayer(player);
         plugin.getBedrockMenus().forget(player.getUniqueId());
@@ -450,46 +469,26 @@ public class RespawnMenuHandler implements Listener {
             return;
         }
 
-        BedMenuEntry entry = getMenuEntry(player, bedUuid);
-        if (entry == null) {
-            openManageMenu(player, holder.getPage());
-            return;
-        }
-
         switch (slot) {
             case ACTION_BACK_SLOT -> openManageMenu(player, holder.getPage());
             case ACTION_RENAME_SLOT -> {
-                if (!entry.status().isPointVerified()) {
+                BedMenuEntry entry = getMenuEntry(player, bedUuid);
+                if (entry == null) {
+                    openManageMenu(player, holder.getPage());
                     return;
                 }
-
                 cancelSession(player.getUniqueId());
                 BedMenuInputListener.beginRenamePrompt(player, bedUuid, holder.getPage(), entry.displayName());
             }
             case ACTION_PRIMARY_SLOT -> {
-                if (!entry.status().isPointVerified()
-                        || entry.status() == BedStatus.DISABLED
-                        || entry.bedData().isPrimary()) {
-                    return;
+                Runnable makePrimary = () -> setPrimaryFromMenu(player, bedUuid, holder.getPage());
+                if (!waitForManagedPoint(player, holder, player.getUniqueId(), bedUuid, makePrimary)) {
+                    makePrimary.run();
                 }
-
-                if (!setPrimaryBed(player, bedUuid)) {
-                    openManageMenu(player, holder.getPage());
-                    return;
-                }
-
-                player.sendMessage(ChatColor.YELLOW + plugin.message("bed-primary-set-successfully-message",
-                        "Primary bed set successfully!"));
-                showManageActionMenu(player, holder.getPage(), bedUuid);
             }
             case ACTION_SHARE_SLOT -> {
                 if (!plugin.getConfig().getBoolean("bed-sharing")) {
                     sendSharingDisabled(player);
-                    showManageActionMenu(player, holder.getPage(), bedUuid);
-                    return;
-                }
-                if (!entry.status().isPointVerified()) {
-                    player.sendMessage(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
                     showManageActionMenu(player, holder.getPage(), bedUuid);
                     return;
                 }
@@ -537,11 +536,18 @@ public class RespawnMenuHandler implements Listener {
                 }
 
                 OfflinePlayer receiver = Bukkit.getOfflinePlayer(targetId);
-                if (sendShareInvite(player, receiver, bedUuid, holder.transfersOwnership())) {
-                    openManageMenu(player, getListPage(player));
-                } else {
-                    showManageActionMenu(player, getListPage(player), bedUuid);
+                Runnable send = () -> {
+                    if (sendShareInvite(player, receiver, bedUuid, holder.transfersOwnership())) {
+                        openManageMenu(player, getListPage(player));
+                    } else {
+                        showManageActionMenu(player, getListPage(player), bedUuid);
+                    }
+                };
+                if (!targetId.equals(player.getUniqueId()) && isKnownPlayer(receiver)
+                        && waitForManagedPoint(player, holder, player.getUniqueId(), bedUuid, send)) {
+                    return;
                 }
+                send.run();
             }
         }
     }
@@ -574,8 +580,22 @@ public class RespawnMenuHandler implements Listener {
         switch (slot) {
             case INVITE_BACK_SLOT -> showShareInviteListMenu(player, holder.getPage());
             case INVITE_ACCEPT_SLOT -> {
-                applyShareInvite(player, invite);
-                showShareInviteListMenu(player, holder.getPage());
+                if (!isUsableInvite(player, invite) || !canSendShareInvite(player, invite.transferOwnership())) {
+                    showShareInviteListMenu(player, holder.getPage());
+                    return;
+                }
+                Runnable accept = () -> {
+                    ShareInvite current = plugin.getPlayerBedStore().getShareInvite(inviteId);
+                    if (invite.equals(current)) {
+                        applyShareInvite(player, current);
+                    } else {
+                        sendInviteUnavailable(player, invite);
+                    }
+                    showShareInviteListMenu(player, holder.getPage());
+                };
+                if (!waitForManagedPoint(player, holder, invite.senderId(), invite.bedUuid(), accept)) {
+                    accept.run();
+                }
             }
             case INVITE_DENY_SLOT -> {
                 if (!isUsableInvite(player, invite)) {
@@ -588,6 +608,29 @@ public class RespawnMenuHandler implements Listener {
             }
             default -> {
             }
+        }
+    }
+
+    private static boolean waitForManagedPoint(Player player, RespawnMenuHolder holder, UUID owner, String bedUuid,
+            Runnable retry) {
+        BedMenuSession session = ACTIVE_SESSIONS.get(player.getUniqueId());
+        if (session == null || !session.canUseView(player, holder)) {
+            return false;
+        }
+        long selection = session.selection;
+        var menus = plugin.getBedrockMenus();
+        boolean bedrock = menus.isCurrentResponse(player, holder);
+        var javaView = bedrock ? null : player.getOpenInventory();
+        try {
+            BedData point = plugin.getPlayerBedStore().readOwnedPoint(owner, bedUuid);
+            return point != null && waitForPointPresence(point,
+                    () -> session.canUseView(player, holder) && session.selection == selection
+                            && (bedrock ? menus.isCurrentResponse(player, holder)
+                                    : player.getOpenInventory() == javaView && isOpenInventory(player, holder)),
+                    retry);
+        } catch (SQLException exception) {
+            // The final action reports storage failures through the usual path.
+            return false;
         }
     }
 
@@ -609,6 +652,14 @@ public class RespawnMenuHandler implements Listener {
     }
 
     private static boolean showListMenu(Player player, BedMenuSession session, MenuPage page, boolean details) {
+        if (session.getMode() == SessionMode.MANAGE && waitForMenuDisplays(session, page.entries(), () ->
+                renderPointList(player, session, page, details))) {
+            return true;
+        }
+        return renderPointList(player, session, page, details);
+    }
+
+    private static boolean renderPointList(Player player, BedMenuSession session, MenuPage page, boolean details) {
         if (!hasMenuChoices(session, page)) {
             handleEmptyMenu(player, session.getMode());
             return false;
@@ -625,13 +676,20 @@ public class RespawnMenuHandler implements Listener {
         Inventory inventory = MenuItems.createInventory(holder, LIST_SIZE, title);
         holder.setInventory(inventory);
 
-        renderListMenu(inventory, page, session);
+        var rows = new RenderedListRow[PAGE_SIZE];
+        renderListMenu(inventory, page, session, rows);
         session.setListPage(page.index());
         boolean shown = presentMenu(player, holder, title, INFO_SLOT,
                 slot -> slot < page.entries().size() ? page.entries().get(slot) : null,
                 details, showDetails -> showListMenu(player, page.index(), showDetails));
         if (shown && isOpenInventory(player, holder)) {
-            syncRefreshTask(session, hasDynamicEntries(page.entries()));
+            // The new page already has live observations. Refresh one interval after it was rendered.
+            session.cancelRefreshTask();
+            if (hasDynamicEntries(page.entries())) {
+                session.renderedRows = rows;
+                session.refreshTask = Bukkit.getScheduler().runTaskTimer(plugin, () -> refreshOpenMenu(session),
+                        20L, 20L);
+            }
         }
         return shown;
     }
@@ -653,11 +711,20 @@ public class RespawnMenuHandler implements Listener {
             return;
         }
 
+        var entries = new ArrayList<>(List.of(entry));
+        if (!waitForMenuDisplays(session, entries, () ->
+                renderManageActions(player, session, listPage, entries.getFirst(), details))) {
+            renderManageActions(player, session, listPage, entries.getFirst(), details);
+        }
+    }
+
+    private static void renderManageActions(Player player, BedMenuSession session, int listPage, BedMenuEntry entry,
+            boolean details) {
         session.setListPage(listPage);
         session.cancelRefreshTask();
 
         RespawnMenuHolder holder = new RespawnMenuHolder(player.getUniqueId(), RespawnMenuHolder.ViewType.ACTIONS,
-                listPage, bedUuid);
+                listPage, entry.uuid());
         String title = plugin.message("bed-actions-title", "Manage bed");
         Inventory inventory = MenuItems.createInventory(holder, ACTION_SIZE, title);
         holder.setInventory(inventory);
@@ -665,7 +732,54 @@ public class RespawnMenuHandler implements Listener {
         renderActionMenu(inventory, entry);
         presentMenu(player, holder, title, ACTION_PREVIEW_SLOT,
                 slot -> slot == ACTION_PREVIEW_SLOT ? entry : null,
-                details, showDetails -> showManageActionMenu(player, listPage, bedUuid, showDetails));
+                details, showDetails -> showManageActionMenu(player, listPage, entry.uuid(), showDetails));
+    }
+
+    private static boolean waitForMenuDisplays(BedMenuSession session, List<BedMenuEntry> entries, Runnable render) {
+        long request = ++session.displayRequest;
+        if (entries.stream().noneMatch(entry -> entry.status() == BedStatus.UNLOADED && entry.liveMaterial() == null)) {
+            return false;
+        }
+
+        Player player = session.player;
+        var inventory = player.getOpenInventory();
+        var holder = session.view;
+        long selection = session.selection;
+        var sameForm = plugin.getBedrockMenus().captureView(player);
+        var config = plugin.getConfig();
+        BooleanSupplier current = () -> session.displayRequest == request && session.selection == selection
+                && session.canUseView(player, holder)
+                && player.getOpenInventory() == inventory && sameForm.getAsBoolean() && plugin.getConfig() == config;
+        List<CompletableFuture<Void>> loads = new ArrayList<>();
+        for (int slot = 0; slot < entries.size(); slot++) {
+            BedMenuEntry entry = entries.get(slot);
+            if (entry.status() != BedStatus.UNLOADED || entry.liveMaterial() != null) {
+                continue;
+            }
+            int index = slot;
+            var loaded = new CompletableFuture<Void>();
+            Runnable observe = () -> {
+                // Capture the block while its asynchronous chunk load is still active.
+                LivePoint live = resolvePoint(player, entry.uuid(), entry.bedData());
+                entries.set(index, entry.withObservation(live.status(), remainingCooldownSeconds(entry.bedData()),
+                        live.blockData()));
+                loaded.complete(null);
+            };
+            if (waitForPointPresence(entry.bedData(), current, observe)) {
+                loads.add(loaded);
+            } else {
+                observe.run();
+            }
+        }
+        if (loads.isEmpty()) {
+            return false;
+        }
+        CompletableFuture.allOf(loads.toArray(CompletableFuture[]::new)).thenRun(() -> {
+            if (current.getAsBoolean()) {
+                render.run();
+            }
+        });
+        return true;
     }
 
     private static void showShareMenu(Player player, String bedUuid, int requestedPage) {
@@ -675,20 +789,13 @@ public class RespawnMenuHandler implements Listener {
             return;
         }
 
-        BedMenuEntry entry = getMenuEntry(player, bedUuid);
-        if (entry == null) {
-            openManageMenu(player, session.getListPage());
-            return;
-        }
-        if (!entry.status().isPointVerified()) {
-            player.sendMessage(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
-            showManageActionMenu(player, session.getListPage(), bedUuid);
-            return;
-        }
-
         List<OfflinePlayer> candidates;
         try {
-            candidates = getShareCandidates(player, bedUuid);
+            if (readSelectedPoint(player, bedUuid, false) == null) {
+                openManageMenu(player, session.getListPage());
+                return;
+            }
+            candidates = PlayerUtils.getKnownPlayerTargets(player.getUniqueId(), bedUuid);
         } catch (SQLException exception) {
             sendStorageFailure(player, exception);
             return;
@@ -747,11 +854,7 @@ public class RespawnMenuHandler implements Listener {
         holder.setInventory(inventory);
 
         renderShareInviteListMenu(inventory, invites, page, totalPages);
-        int startIndex = page * PAGE_SIZE;
-        int pointCount = Math.min(PAGE_SIZE, invites.size() - startIndex);
-        presentMenu(player, holder, title, INFO_SLOT,
-                slot -> slot < pointCount ? getInviteBedEntry(invites.get(startIndex + slot), false) : null,
-                false, null);
+        presentMenu(player, holder, title, INFO_SLOT);
     }
 
     private static void showShareInviteActionMenu(Player player, int listPage, UUID inviteId) {
@@ -780,7 +883,7 @@ public class RespawnMenuHandler implements Listener {
         Inventory inventory = MenuItems.createInventory(holder, ACTION_SIZE, title);
         holder.setInventory(inventory);
 
-        BedMenuEntry entry = getInviteBedEntry(invite, !details && !plugin.getBedrockMenus().isBedrockPlayer(player));
+        BedMenuEntry entry = getInviteBedEntry(invite);
         renderShareInviteActionMenu(inventory, invite, entry);
         presentMenu(player, holder, title, INVITE_PREVIEW_SLOT,
                 slot -> slot == INVITE_PREVIEW_SLOT ? entry : null,
@@ -797,7 +900,7 @@ public class RespawnMenuHandler implements Listener {
         RespawnMenuHolder previousView = session.view;
         session.view = holder;
         Inventory inventory = holder.getInventory();
-        Delivery delivery = plugin.getBedrockMenus().open(player, inventory, title, informationSlot, session, pointAtSlot,
+        Delivery delivery = plugin.getBedrockMenus().open(player, inventory, title, informationSlot, holder, pointAtSlot,
                 () -> session.canUseView(player, holder),
                 slot -> selectBedrockSlot(player, session, holder, slot), () -> closeMenu(session),
                 details, openPointView);
@@ -837,57 +940,87 @@ public class RespawnMenuHandler implements Listener {
         return holder != null && player.getOpenInventory().getTopInventory().getHolder(false) == holder;
     }
 
-    private static void renderListMenu(Inventory inventory, MenuPage menuPage, BedMenuSession session) {
-        inventory.clear();
-        fillBottomRow(inventory);
+    private static void renderListMenu(Inventory inventory, MenuPage menuPage, BedMenuSession session,
+            RenderedListRow[] rows) {
+        ItemStack[] contents = new ItemStack[LIST_SIZE];
+        Arrays.fill(contents, PAGE_SIZE, LIST_SIZE,
+                createControlItem(Material.BLACK_STAINED_GLASS_PANE, ChatColor.DARK_GRAY + " ", List.of()));
 
         int page = menuPage.index();
         int totalPages = menuPage.totalPages();
         for (int slot = 0; slot < menuPage.entries().size(); slot++) {
-            inventory.setItem(slot, createBedListItem(menuPage.entries().get(slot), session));
+            var entry = menuPage.entries().get(slot);
+            var previous = rows[slot];
+            if (session.getMode() == SessionMode.MANAGE && previous != null
+                    && entry.status() == BedStatus.UNLOADED && entry.liveMaterial() == null) {
+                var observation = previous.entry();
+                if (entry.uuid().equals(observation.uuid())
+                        && entry.bedData().getBedWorld().equals(observation.bedData().getBedWorld())
+                        && entry.bedData().getBedCoords().equals(observation.bedData().getBedCoords())) {
+                    // Keep this view's last observation until Paper has the block loaded again.
+                    entry = new BedMenuEntry(entry.uuid(), entry.bedData(), entry.displayName(), entry.status(),
+                            entry.remainingCooldownSeconds(), observation.liveMaterial(), observation.currentCharges(),
+                            observation.maxCharges());
+                }
+            }
+            Material material = session.getMode() == SessionMode.MANAGE
+                    ? entry.managementMaterial() : entry.displayMaterial();
+            var display = new ListRowDisplay(material, entry.displayAmount(), entry.displayName(),
+                    buildBedLore(entry, session), entry.uuid(), entry.status());
+            if (rows[slot] == null || !display.equals(rows[slot].display())) {
+                rows[slot] = new RenderedListRow(entry, display, createBedListItem(display));
+            }
+            contents[slot] = rows[slot].item();
         }
+        Arrays.fill(rows, menuPage.entries().size(), PAGE_SIZE, null);
 
         if (page > 0) {
-            inventory.setItem(PREVIOUS_PAGE_SLOT, createControlItem(Material.ARROW,
-                    ChatColor.YELLOW + plugin.message("respawn-menu-previous", "Previous page"), List.of()));
+            contents[PREVIOUS_PAGE_SLOT] = createControlItem(Material.ARROW,
+                    ChatColor.YELLOW + plugin.message("respawn-menu-previous", "Previous page"), List.of());
         }
 
         if (session.getMode() == SessionMode.RESPAWN) {
-            inventory.setItem(INFO_SLOT, createControlItem(Material.COMPASS,
+            contents[INFO_SLOT] = createControlItem(Material.COMPASS,
                     ChatColor.GOLD + plugin.message("respawn-menu-page", "Page {1}/{2}")
                             .replace("{1}", Integer.toString(page + 1))
                             .replace("{2}", Integer.toString(totalPages)),
-                    List.of(ChatColor.GRAY + plugin.message("respawn-menu-prompt", "Choose a respawn bed"))));
-            inventory.setItem(PRIMARY_ACTION_SLOT, createControlItem(Material.GRASS_BLOCK,
+                    List.of(ChatColor.GRAY + plugin.message("respawn-menu-prompt", "Choose a respawn bed")));
+            contents[PRIMARY_ACTION_SLOT] = createControlItem(Material.GRASS_BLOCK,
                     ChatColor.YELLOW + plugin.message("respawn-menu-spawn", "Respawn at spawn"),
                     List.of(ChatColor.GRAY + plugin.message("respawn-menu-spawn-lore",
-                            "Leave this menu and use the normal respawn point."))));
-            inventory.setItem(CLOSE_SLOT, createControlItem(Material.BARRIER,
+                            "Leave this menu and use the normal respawn point.")));
+            contents[CLOSE_SLOT] = createControlItem(Material.BARRIER,
                     ChatColor.RED + plugin.message("respawn-menu-close", "Close menu"),
                     List.of(ChatColor.GRAY + plugin.message("respawn-menu-close-lore",
-                            "Close now and default to your normal respawn point."))));
+                            "Close now and default to your normal respawn point.")));
         } else {
-            inventory.setItem(INFO_SLOT, createControlItem(Material.BOOK,
+            contents[INFO_SLOT] = createControlItem(Material.BOOK,
                     ChatColor.GOLD + plugin.message("manage-menu-page", "Beds {1}/{2}")
                             .replace("{1}", Integer.toString(page + 1))
                             .replace("{2}", Integer.toString(totalPages)),
                     List.of(ChatColor.GRAY + sharingModeMessage("manage-menu-prompt",
                             "Click a bed to rename, remove, or share it.", "manage-menu-prompt-transfer",
-                            "Click a bed to rename, remove, or transfer it."))));
-            inventory.setItem(PRIMARY_ACTION_SLOT, createControlItem(Material.BARRIER,
+                            "Click a bed to rename, remove, or transfer it.")));
+            contents[PRIMARY_ACTION_SLOT] = createControlItem(Material.BARRIER,
                     ChatColor.RED + plugin.message("manage-menu-close", "Close menu"),
                     List.of(ChatColor.GRAY + plugin.message("manage-menu-close-lore",
-                            "Close the beds management menu."))));
+                            "Close the beds management menu.")));
             List<ShareInvite> invites = getPendingShareInvites(Bukkit.getPlayer(
                     ((RespawnMenuHolder) inventory.getHolder()).getPlayerId()));
             if (!invites.isEmpty()) {
-                inventory.setItem(CLOSE_SLOT, createShareInvitesButton(invites.size()));
+                contents[CLOSE_SLOT] = createShareInvitesButton(invites.size());
             }
         }
 
         if (page < totalPages - 1) {
-            inventory.setItem(NEXT_PAGE_SLOT, createControlItem(Material.ARROW,
-                    ChatColor.YELLOW + plugin.message("respawn-menu-next", "Next page"), List.of()));
+            contents[NEXT_PAGE_SLOT] = createControlItem(Material.ARROW,
+                    ChatColor.YELLOW + plugin.message("respawn-menu-next", "Next page"), List.of());
+        }
+
+        for (int slot = 0; slot < contents.length; slot++) {
+            if (!Objects.equals(contents[slot], inventory.getItem(slot))) {
+                inventory.setItem(slot, contents[slot]);
+            }
         }
     }
 
@@ -895,9 +1028,7 @@ public class RespawnMenuHandler implements Listener {
         fillInventory(inventory, Material.GRAY_STAINED_GLASS_PANE, ChatColor.DARK_GRAY + " ");
 
         inventory.setItem(ACTION_PREVIEW_SLOT, createBedPreviewItem(entry));
-        inventory.setItem(ACTION_RENAME_SLOT, createActionItem(
-                entry.status().isPointVerified() ? Material.NAME_TAG : Material.GRAY_DYE,
-                entry.status().isPointVerified(),
+        inventory.setItem(ACTION_RENAME_SLOT, createActionItem(Material.NAME_TAG, true,
                 plugin.message("bed-action-rename", "Rename bed"),
                 plugin.message("bed-action-rename-lore", "Rename this saved bed.")));
         inventory.setItem(ACTION_PRIMARY_SLOT, createPrimaryActionItem(entry));
@@ -987,7 +1118,7 @@ public class RespawnMenuHandler implements Listener {
 
         inventory.setItem(INVITE_PREVIEW_SLOT, createShareInvitePreviewItem(invite, entry));
         String blockedReason = sharingPolicyMessage(invite.transferOwnership());
-        if (blockedReason == null && (entry == null || !entry.status().isPointVerified())) {
+        if (blockedReason == null && (entry == null || !entry.canVerifyPoint())) {
             BedStatus status = entry == null ? BedStatus.MISSING : entry.status();
             blockedReason = status.pointUnavailableMessage(plugin);
         }
@@ -1006,27 +1137,28 @@ public class RespawnMenuHandler implements Listener {
                 ChatColor.YELLOW + plugin.message("bed-action-back", "Back to points"), List.of()));
     }
 
-    private static ItemStack createBedListItem(BedMenuEntry entry, BedMenuSession session) {
-        ItemStack item = new ItemStack(entry.displayMaterial(), entry.displayAmount());
+    private static ItemStack createBedListItem(ListRowDisplay display) {
+        ItemStack item = new ItemStack(display.material(), display.amount());
         ItemMeta meta = item.getItemMeta();
 
-        MenuItems.setName(meta, switch (entry.status()) {
-            case AVAILABLE -> ChatColor.GREEN + entry.displayName();
-            case COOLDOWN -> ChatColor.GOLD + entry.displayName();
-            case DEPLETED, DISABLED, MISSING, UNVERIFIABLE, OBSTRUCTED -> ChatColor.RED + entry.displayName();
+        MenuItems.setName(meta, switch (display.status()) {
+            case AVAILABLE -> ChatColor.GREEN + display.name();
+            case COOLDOWN -> ChatColor.GOLD + display.name();
+            case UNLOADED -> ChatColor.WHITE + display.name();
+            case DEPLETED, DISABLED, MISSING, UNVERIFIABLE, OBSTRUCTED -> ChatColor.RED + display.name();
         });
-        MenuItems.setLore(meta, buildBedLore(entry, session));
+        MenuItems.setLore(meta, display.lore());
 
         PersistentDataContainer data = meta.getPersistentDataContainer();
-        data.set(PluginKeys.uuid(), PersistentDataType.STRING, entry.uuid());
-        data.set(PluginKeys.menuStatus(), PersistentDataType.STRING, entry.status().name());
+        data.set(PluginKeys.uuid(), PersistentDataType.STRING, display.uuid());
+        data.set(PluginKeys.menuStatus(), PersistentDataType.STRING, display.status().name());
 
         MenuItems.applyMenuMeta(item, meta);
         return item;
     }
 
     private static ItemStack createBedPreviewItem(BedMenuEntry entry) {
-        ItemStack item = new ItemStack(entry.displayMaterial(), entry.displayAmount());
+        ItemStack item = new ItemStack(entry.managementMaterial(), entry.displayAmount());
         ItemMeta meta = item.getItemMeta();
         MenuItems.setName(meta, ChatColor.YELLOW + entry.displayName());
 
@@ -1043,6 +1175,7 @@ public class RespawnMenuHandler implements Listener {
                     "This respawn anchor has no charges."));
             case DISABLED -> lore.add(ChatColor.RED + plugin.message("respawn-anchor-disabled",
                     "Respawn anchors are disabled in config."));
+            case UNLOADED -> lore.add(unloadedPointLore());
             case MISSING, UNVERIFIABLE -> lore.add(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
             case OBSTRUCTED -> lore.add(ChatColor.RED + plugin.message("respawn-menu-bed-obstructed",
                     "Your bed is obstructed. Choose a different registered respawn point."));
@@ -1053,7 +1186,7 @@ public class RespawnMenuHandler implements Listener {
     }
 
     private static ItemStack createPrimaryActionItem(BedMenuEntry entry) {
-        if (!entry.status().isPointVerified() || entry.status() == BedStatus.DISABLED) {
+        if (!entry.canVerifyPoint() || isAnchorDisabled(entry.bedData())) {
             return createActionItem(Material.GRAY_DYE, false,
                     plugin.message("bed-action-primary", "Set primary"),
                     plugin.message("bed-action-unavailable-lore", "This action is unavailable for this respawn point."));
@@ -1069,8 +1202,12 @@ public class RespawnMenuHandler implements Listener {
                 plugin.message("bed-action-primary-lore", "Make this your primary bed."));
     }
 
+    private static boolean isAnchorDisabled(BedData point) {
+        return point.isRespawnAnchor() && !plugin.getConfig().getBoolean("respawn-anchors-enabled");
+    }
+
     private static ItemStack createShareActionItem(BedMenuEntry entry) {
-        if (!entry.status().isPointVerified()) {
+        if (!entry.canVerifyPoint()) {
             return createActionItem(Material.GRAY_DYE, false,
                     sharingModeMessage("bed-action-share", "Share bed", "bed-action-transfer", "Transfer point"),
                     plugin.message("bed-action-unavailable-lore", "This action is unavailable for missing beds."));
@@ -1127,7 +1264,7 @@ public class RespawnMenuHandler implements Listener {
 
     private static ItemStack createShareInvitePreviewItem(ShareInvite invite, BedMenuEntry entry) {
         BedData bedData = entry == null ? null : entry.bedData();
-        Material material = bedData == null ? Material.BARRIER : bedData.getBedMaterial();
+        Material material = entry == null || entry.liveMaterial() == null ? Material.BARRIER : entry.liveMaterial();
         ItemStack item = new ItemStack(material, 1);
         ItemMeta meta = item.getItemMeta();
         MenuItems.setName(meta, ChatColor.YELLOW + inviteModeMessage(invite, "bed-share-invite-preview",
@@ -1160,20 +1297,37 @@ public class RespawnMenuHandler implements Listener {
         return item;
     }
 
-    private static boolean setPrimaryBed(Player player, String uuid) {
-        PlayerBedsData playerBedsData = getPlayerBedsData(player);
-        if (playerBedsData == null || playerBedsData.getPlayerBedData() == null) {
-            return false;
+    private static void setPrimaryFromMenu(Player player, String uuid, int page) {
+        try {
+            BedData point = readSelectedPoint(player, uuid, false);
+            if (point == null || point.isPrimary() || isAnchorDisabled(point)) {
+                return;
+            }
+            BedStatus status = sourceStatus(inspectLoadedRespawnPoint(point, uuid).presence());
+            if (!status.isPointVerified()) {
+                player.sendMessage(ChatColor.RED + status.pointUnavailableMessage(plugin));
+                return;
+            }
+            if (!setPrimaryBed(player, uuid)) {
+                openManageMenu(player, page);
+                return;
+            }
+        } catch (SQLException exception) {
+            sendStorageFailure(player, exception);
+            return;
         }
-        if (!playerBedsData.setPrimaryBed(uuid)) {
-            return false;
-        }
+        player.sendMessage(ChatColor.YELLOW + plugin.message("bed-primary-set-successfully-message",
+                "Primary bed set successfully!"));
+        showManageActionMenu(player, page, uuid);
+    }
 
-        if (savePlayerBedsData(player, playerBedsData)) {
-            return true;
+    private static boolean setPrimaryBed(Player player, String uuid) {
+        try {
+            return plugin.getPlayerBedStore().setPrimaryPoint(player.getUniqueId(), uuid);
+        } catch (SQLException exception) {
+            sendStorageFailure(player, exception);
+            return false;
         }
-        sendStorageFailure(player);
-        return false;
     }
 
     private static void trySavedPoint(Player player, String uuid, boolean timedOut, boolean requestChunks) {
@@ -1190,7 +1344,7 @@ public class RespawnMenuHandler implements Listener {
                     : resolvePoint(player, uuid, bedData);
             if (live.status() == BedStatus.AVAILABLE) {
                 teleportToSavedBed(player, uuid, bedData, timedOut);
-            } else if (live.status() != BedStatus.UNVERIFIABLE || !requestChunks || session == null
+            } else if (live.status() != BedStatus.UNLOADED || !requestChunks || session == null
                     || !waitForPointChunks(session, uuid, bedData, timedOut)) {
                 handlePointUnavailable(player, live.status(), timedOut);
             }
@@ -1230,7 +1384,7 @@ public class RespawnMenuHandler implements Listener {
                     return;
                 }
                 session.pointChunks = null;
-                if (session.player.isOnline() && session.respawnPhase == RespawnPhase.CHOOSING
+                if (session.player.isConnected() && session.respawnPhase == RespawnPhase.CHOOSING
                         && (timedOut || session.view == view)) {
                     trySavedPoint(session.player, uuid, timedOut, false);
                 }
@@ -1251,7 +1405,7 @@ public class RespawnMenuHandler implements Listener {
         }
         if (status == BedStatus.OBSTRUCTED) {
             sendObstructedMessage(player);
-        } else if (status == BedStatus.UNVERIFIABLE) {
+        } else if (status == BedStatus.UNLOADED || status == BedStatus.UNVERIFIABLE) {
             player.sendMessage(ChatColor.RED + status.pointUnavailableMessage(plugin));
         }
         showListMenu(player, getListPage(player));
@@ -1300,12 +1454,24 @@ public class RespawnMenuHandler implements Listener {
     }
 
     static void recoverPendingRespawn(Player player) {
+        if (!player.isConnected()) {
+            return;
+        }
+        BedMenuSession session = ACTIVE_SESSIONS.get(player.getUniqueId());
+        if (TeleportUtils.isInFlight(player)) {
+            if (session != null && session.player == player && session.getMode() == SessionMode.RESPAWN
+                    && session.respawnPhase != RespawnPhase.TELEPORTING && session.respawnPhase != RespawnPhase.RECOVERY) {
+                session.cancelAllTasks();
+                closeSessionView(session);
+                enterTeleportRecovery(session);
+            }
+            sendRespawnTeleportPending(player);
+            return;
+        }
         String encoded = readPendingSpawn(player);
         PendingSpawn pending = PendingSpawn.decode(encoded);
-        BedMenuSession session = ACTIVE_SESSIONS.get(player.getUniqueId());
-        if (session != null && session.defaultSpawn != null && !session.defaultSpawn.equals(pending)) {
-            pending = session.defaultSpawn;
-            encoded = writePendingSpawn(player, pending);
+        if (session != null && session.player == player && session.respawnPhase == RespawnPhase.TELEPORTING) {
+            return;
         }
         if (pending == null) {
             PersistentDataContainer data = player.getPersistentDataContainer();
@@ -1342,15 +1508,15 @@ public class RespawnMenuHandler implements Listener {
 
     private static void handleDefaultRespawnFailure(Player player) {
         BedMenuSession session = ACTIVE_SESSIONS.get(player.getUniqueId());
-        if (session == null || session.getMode() != SessionMode.RESPAWN) {
+        if (session == null || session.player != player || session.getMode() != SessionMode.RESPAWN) {
             return;
         }
         if (session.skyLocation == null) {
             cancelSession(player.getUniqueId());
         } else {
-            session.respawnPhase = RespawnPhase.RECOVERY;
             session.cancelAllTasks();
             closeSessionView(session);
+            enterTeleportRecovery(session);
         }
     }
 
@@ -1359,14 +1525,19 @@ public class RespawnMenuHandler implements Listener {
                 "Could not reach your default spawn. Use /beds or rejoin to try again."));
     }
 
+    private static void sendRespawnTeleportPending(Player player) {
+        player.sendMessage(ChatColor.YELLOW + plugin.message("respawn-teleport-pending",
+                "A teleport is still pending. Use /beds after it finishes, or rejoin to recover your spawn."));
+    }
+
     private static void teleportForRespawn(Player player, String pendingDestination, Supplier<Location> destination,
             Consumer<Boolean> onCompletion) {
-        if (!player.isOnline()) {
+        if (!player.isConnected()) {
             return;
         }
         UUID playerId = player.getUniqueId();
         BedMenuSession session = ACTIVE_SESSIONS.get(playerId);
-        if (session == null || session.getMode() != SessionMode.RESPAWN) {
+        if (session == null || session.player != player || session.getMode() != SessionMode.RESPAWN) {
             cancelSession(playerId);
             session = new BedMenuSession(player, SessionMode.RESPAWN, null);
             ACTIVE_SESSIONS.put(playerId, session);
@@ -1384,23 +1555,56 @@ public class RespawnMenuHandler implements Listener {
         session.cancelAllTasks();
         session.scheduleTransition(0L, () -> {
             closeSessionView(session);
-            if (!session.isCurrent()) {
+            if (!session.isCurrent() || !player.isConnected()) {
                 return;
             }
-            teleport(player, destination.get()).thenAccept(arrived -> {
-                if (!session.isCurrent() || !player.isOnline()
-                        || !Objects.equals(pendingDestination, readPendingSpawn(player))) {
-                    return;
-                }
-                if (arrived) {
-                    player.getPersistentDataContainer().remove(PluginKeys.spawnLoc());
-                    cancelSession(player.getUniqueId());
-                } else {
-                    session.respawnPhase = RespawnPhase.RECOVERY;
-                }
-                onCompletion.accept(arrived);
-            });
+            if (!Objects.equals(pendingDestination, readPendingSpawn(player))) {
+                enterTeleportRecovery(session);
+                return;
+            }
+            if (!teleport(player, destination,
+                    outcome -> finishRespawnTeleport(session, pendingDestination, outcome, onCompletion))) {
+                enterTeleportRecovery(session);
+                sendRespawnTeleportPending(player);
+            }
         });
+    }
+
+    private static void finishRespawnTeleport(BedMenuSession session, String pendingDestination, Outcome outcome,
+            Consumer<Boolean> onCompletion) {
+        if (!session.isCurrent()) {
+            return;
+        }
+        Player player = session.player;
+        if (!Objects.equals(pendingDestination, readPendingSpawn(player))) {
+            enterTeleportRecovery(session);
+            return;
+        }
+        if (outcome == Outcome.NO_RESPONSE) {
+            enterTeleportRecovery(session);
+            sendRespawnTeleportPending(player);
+            return;
+        }
+        boolean arrived = outcome == Outcome.ARRIVED;
+        if (arrived) {
+            player.getPersistentDataContainer().remove(PluginKeys.spawnLoc());
+            cancelSession(player.getUniqueId());
+        } else {
+            enterTeleportRecovery(session);
+        }
+        onCompletion.accept(arrived);
+    }
+
+    private static void enterTeleportRecovery(BedMenuSession session) {
+        session.respawnPhase = RespawnPhase.RECOVERY;
+        releaseRespawnProtectionIfSafe(session);
+    }
+
+    private static void releaseRespawnProtectionIfSafe(BedMenuSession session) {
+        if (session.skyLocation == null || !stillAtSkyLocation(session.player.getLocation(), session.skyLocation)) {
+            session.skyLocation = null;
+            undoPropPlayer(session.player);
+        }
     }
 
     private static boolean tryRespawnAtPrimaryBed(Player player) {
@@ -1491,7 +1695,7 @@ public class RespawnMenuHandler implements Listener {
         BedData point;
         String receiverName = getOfflinePlayerName(receiver);
         try {
-            point = store.readOwnedPoint(owner.getUniqueId(), bedUuid);
+            point = readSelectedPoint(owner, bedUuid, false);
             if (point == null) {
                 owner.sendMessage(ChatColor.RED + plugin.message("bed-not-registered-message",
                         "You have not registered this bed!"));
@@ -1571,7 +1775,7 @@ public class RespawnMenuHandler implements Listener {
                 return false;
             }
             // Verify only this point before entering the ownership transaction, which rechecks its loaded UUID.
-            BedStatus status = sourceStatus(inspectRespawnPoint(point, invite.bedUuid()).presence());
+            BedStatus status = sourceStatus(inspectLoadedRespawnPoint(point, invite.bedUuid()).presence());
             if (!status.isPointVerified()) {
                 receiver.sendMessage(ChatColor.RED + status.pointUnavailableMessage(plugin));
                 return false;
@@ -1704,14 +1908,13 @@ public class RespawnMenuHandler implements Listener {
         return plugin.getPlayerBedStore().getPendingShareInvites(player.getUniqueId());
     }
 
-    private static BedMenuEntry getInviteBedEntry(ShareInvite invite, boolean loadChunks) {
+    private static BedMenuEntry getInviteBedEntry(ShareInvite invite) {
         try {
             BedData point = plugin.getPlayerBedStore().readOwnedPoint(invite.senderId(), invite.bedUuid());
             if (point == null) {
                 return null;
             }
-            var inspection = loadChunks ? inspectRespawnPoint(point, invite.bedUuid())
-                    : inspectLoadedRespawnPoint(point, invite.bedUuid());
+            var inspection = inspectLoadedRespawnPoint(point, invite.bedUuid());
             return BedMenuEntry.create(plugin, invite.bedUuid(), point, 1, sourceStatus(inspection.presence()),
                     0L, inspection.blockData());
         } catch (SQLException exception) {
@@ -1778,14 +1981,19 @@ public class RespawnMenuHandler implements Listener {
 
     private static BedMenuEntry createMenuEntry(Player player, String uuid, BedData bedData, int index) {
         LivePoint live = resolvePoint(player, uuid, bedData);
-        long remainingSeconds = Math.max(0L, (bedData.getBedCooldown() - System.currentTimeMillis() + 999L) / 1000L);
-        return BedMenuEntry.create(plugin, uuid, bedData, index, live.status(), remainingSeconds, live.blockData());
+        return BedMenuEntry.create(plugin, uuid, bedData, index, live.status(), remainingCooldownSeconds(bedData),
+                live.blockData());
+    }
+
+    private static long remainingCooldownSeconds(BedData bedData) {
+        return Math.max(0L, (bedData.getBedCooldown() - System.currentTimeMillis() + 999L) / 1000L);
     }
 
     private static LivePoint resolvePoint(Player player, String uuid, BedData bedData) {
         var inspection = inspectLoadedRespawnPoint(bedData, uuid);
         if (inspection.presence() == Presence.UNVERIFIABLE) {
-            return new LivePoint(BedStatus.UNVERIFIABLE, null, null);
+            return new LivePoint(inspection.chunkUnloaded() ? BedStatus.UNLOADED : BedStatus.UNVERIFIABLE,
+                    null, null);
         }
         if (inspection.presence() == Presence.ABSENT) {
             return new LivePoint(BedStatus.MISSING, null, null);
@@ -1804,7 +2012,7 @@ public class RespawnMenuHandler implements Listener {
 
         var result = searchLoadedTerrain(bedData.getBedLocation(), bedData.getSpawnLocation());
         if (result.unavailable()) {
-            return new LivePoint(BedStatus.UNVERIFIABLE, null, null);
+            return new LivePoint(BedStatus.UNLOADED, observed, null);
         }
         return new LivePoint(result.location() == null ? BedStatus.OBSTRUCTED : BedStatus.AVAILABLE,
                 observed, result.location());
@@ -1813,30 +2021,6 @@ public class RespawnMenuHandler implements Listener {
     private static void sendObstructedMessage(Player player) {
         player.sendMessage(ChatColor.RED + plugin.message("respawn-menu-bed-obstructed",
                 "Your bed is obstructed. Choose a different registered respawn point."));
-    }
-
-    private static List<OfflinePlayer> getShareCandidates(Player player, String bedUuid) throws SQLException {
-        Map<UUID, OfflinePlayer> knownPlayers = new HashMap<>();
-        Bukkit.getOnlinePlayers().forEach(target -> knownPlayers.put(target.getUniqueId(), target));
-        for (OfflinePlayer target : Bukkit.getOfflinePlayers()) {
-            if (target != null) {
-                knownPlayers.put(target.getUniqueId(), target);
-            }
-        }
-
-        Set<UUID> existingOwners = plugin.getPlayerBedStore().getOwners(bedUuid);
-        List<OfflinePlayer> candidates = new ArrayList<>();
-        for (OfflinePlayer target : knownPlayers.values()) {
-            if (target == null
-                    || target.getUniqueId().equals(player.getUniqueId())
-                    || existingOwners.contains(target.getUniqueId())) {
-                continue;
-            }
-
-            candidates.add(target);
-        }
-        candidates.sort(PlayerUtils.offlinePlayerListComparator());
-        return candidates;
     }
 
     private static Comparator<ShareInvite> shareInviteSenderComparator() {
@@ -1890,6 +2074,11 @@ public class RespawnMenuHandler implements Listener {
                         + plugin.message("respawn-anchor-depleted", "This respawn anchor has no charges."));
                 case DISABLED -> lore.add(ChatColor.RED
                         + plugin.message("respawn-anchor-disabled", "Respawn anchors are disabled in config."));
+                case UNLOADED -> {
+                    lore.add(unloadedPointLore());
+                    lore.add(ChatColor.YELLOW + plugin.message("respawn-menu-click-respawn",
+                            "Left-click to respawn here."));
+                }
                 case MISSING, UNVERIFIABLE -> lore.add(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
                 case OBSTRUCTED -> lore.add(ChatColor.RED + plugin.message("respawn-menu-bed-obstructed",
                         "Your bed is obstructed. Choose a different registered respawn point."));
@@ -1914,8 +2103,10 @@ public class RespawnMenuHandler implements Listener {
                             + plugin.message("respawn-anchor-disabled", "Respawn anchors are disabled in config."));
                     lore.add(ChatColor.YELLOW + plugin.message("manage-menu-click-manage", "Click to manage this bed."));
                 }
-                case MISSING, UNVERIFIABLE -> {
-                    lore.add(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
+                case MISSING, UNLOADED, UNVERIFIABLE -> {
+                    lore.add(entry.status() == BedStatus.UNLOADED
+                            ? unloadedPointLore()
+                            : ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
                     lore.add(ChatColor.YELLOW + plugin.message("manage-menu-click-manage", "Click to manage this bed."));
                 }
                 case OBSTRUCTED -> {
@@ -1927,6 +2118,11 @@ public class RespawnMenuHandler implements Listener {
         }
 
         return lore;
+    }
+
+    private static String unloadedPointLore() {
+        return ChatColor.GRAY
+                + plugin.message("respawn-menu-point-check-on-use", "This point will be checked when needed.");
     }
 
     private static boolean hasDynamicEntries(List<BedMenuEntry> entries) {
@@ -1957,7 +2153,7 @@ public class RespawnMenuHandler implements Listener {
     private static boolean hasMenuChoices(BedMenuSession session, MenuPage page) {
         return !page.entries().isEmpty() && (session.getMode() == SessionMode.MANAGE || page.totalPages() > 1
                 || page.entries().stream().anyMatch(entry -> entry.status() == BedStatus.AVAILABLE
-                        || entry.status() == BedStatus.UNVERIFIABLE));
+                        || entry.status() == BedStatus.UNLOADED || entry.status() == BedStatus.UNVERIFIABLE));
     }
 
     private static void scheduleRespawnTimeout(Player player, BedMenuSession session) {
@@ -1972,16 +2168,6 @@ public class RespawnMenuHandler implements Listener {
                 }
             }
         }, ticks);
-    }
-
-    private static void syncRefreshTask(BedMenuSession session, boolean hasDynamicEntries) {
-        if (!hasDynamicEntries) {
-            session.cancelRefreshTask();
-            return;
-        }
-        if (session.refreshTask == null) {
-            session.refreshTask = Bukkit.getScheduler().runTaskTimer(plugin, () -> refreshOpenMenu(session), 20L, 20L);
-        }
     }
 
     private static void refreshOpenMenu(BedMenuSession session) {
@@ -2006,8 +2192,10 @@ public class RespawnMenuHandler implements Listener {
             return;
         }
 
-        renderListMenu(holder.getInventory(), page, session);
-        syncRefreshTask(session, hasDynamicEntries(page.entries()));
+        renderListMenu(holder.getInventory(), page, session, session.renderedRows);
+        if (!hasDynamicEntries(page.entries())) {
+            session.cancelRefreshTask();
+        }
     }
 
     public static void refreshWorldPolicyViews() {
@@ -2049,24 +2237,29 @@ public class RespawnMenuHandler implements Listener {
     private static void closeSessionView(BedMenuSession session) {
         RespawnMenuHolder holder = session.view;
         session.view = null;
-        plugin.getBedrockMenus().close(session.player.getUniqueId(), session);
+        plugin.getBedrockMenus().close(session.player.getUniqueId(), holder);
         if (isOpenInventory(session.player, holder)) {
             session.player.closeInventory();
         }
     }
 
     public static void shutdown() {
+        releasePointChunkHolds();
         List<BedMenuSession> sessions = List.copyOf(ACTIVE_SESSIONS.values());
         ACTIVE_SESSIONS.clear();
         for (BedMenuSession session : sessions) {
             Player player = session.player;
             try {
                 disposeSession(session);
-                if (session.skyLocation != null && player.isOnline() && !player.isDead()
+                if (session.skyLocation != null && player.isConnected() && !player.isDead()
+                        && !TeleportUtils.isInFlight(player)
                         && stillAtSkyLocation(player.getLocation(), session.skyLocation)) {
                     // The scheduler cannot finish an asynchronous recovery during disable.
-                    Location destination = session.defaultSpawn.resolve();
-                    if (destination != null && player.teleport(destination)) {
+                    String encoded = readPendingSpawn(player);
+                    PendingSpawn pending = PendingSpawn.decode(encoded);
+                    Location destination = pending == null ? null : pending.resolve();
+                    if (destination != null && player.teleport(destination)
+                            && Objects.equals(encoded, readPendingSpawn(player))) {
                         player.getPersistentDataContainer().remove(PluginKeys.spawnLoc());
                     }
                 }
@@ -2074,6 +2267,7 @@ public class RespawnMenuHandler implements Listener {
                 plugin.getLogger().log(Level.WARNING, "Could not finish respawn cleanup for " + player.getName(), exception);
             }
         }
+        TeleportUtils.shutdown();
     }
 
     private static boolean stillAtSkyLocation(Location current, Location skyLocation) {
@@ -2091,6 +2285,13 @@ public class RespawnMenuHandler implements Listener {
     }
 
     private record MenuPage(int index, int totalPages, List<BedMenuEntry> entries) {
+    }
+
+    private record ListRowDisplay(Material material, int amount, String name, List<String> lore, String uuid,
+                                  BedStatus status) {
+    }
+
+    private record RenderedListRow(BedMenuEntry entry, ListRowDisplay display, ItemStack item) {
     }
 
     private record LivePoint(BedStatus status, BlockData blockData, Location destination) {
@@ -2115,9 +2316,12 @@ public class RespawnMenuHandler implements Listener {
         private Location requestedSkyLocation;
         private Location skyLocation;
         private RespawnMenuHolder view;
+        private long selection;
+        private long displayRequest;
         private BukkitTask transitionTask;
         private BukkitTask timeoutTask;
         private BukkitTask refreshTask;
+        private RenderedListRow[] renderedRows;
         private CompletableFuture<Void> pointChunks;
         private int listPage = 0;
 
@@ -2144,7 +2348,7 @@ public class RespawnMenuHandler implements Listener {
         }
 
         private boolean canUseView(Player viewer, RespawnMenuHolder holder) {
-            return player == viewer && isCurrent() && view == holder
+            return player == viewer && player.isConnected() && isCurrent() && view == holder
                     && (mode == SessionMode.MANAGE || respawnPhase == RespawnPhase.CHOOSING);
         }
 
@@ -2156,7 +2360,7 @@ public class RespawnMenuHandler implements Listener {
             transitionTask = Bukkit.getScheduler().runTaskLater(plugin, () -> {
                 transitionTask = null;
                 if (isCurrent()) {
-                    if (player.isOnline()) {
+                    if (player.isConnected()) {
                         action.run();
                     } else {
                         cancelSession(player.getUniqueId());
@@ -2173,6 +2377,7 @@ public class RespawnMenuHandler implements Listener {
         }
 
         public void cancelRefreshTask() {
+            renderedRows = null;
             if (refreshTask != null) {
                 refreshTask.cancel();
                 refreshTask = null;

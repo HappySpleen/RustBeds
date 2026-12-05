@@ -3,7 +3,9 @@ package me.happy.rustbeds.utils;
 import me.happy.rustbeds.RustBeds;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -37,7 +39,7 @@ public final class DatabaseBackupChecks {
 
     public static void run(RustBeds plugin) throws Exception {
         var originalFolder = plugin.getDataFolder();
-        var directory = Files.createTempDirectory(originalFolder.toPath(), "database backup #");
+        var directory = Files.createTempDirectory(originalFolder.toPath(), "database backup # %23 %25 % '");
         var dataFolder = JavaPlugin.class.getDeclaredField("dataFolder");
         dataFolder.setAccessible(true);
         var config = plugin.getConfig();
@@ -117,6 +119,71 @@ public final class DatabaseBackupChecks {
 
             upgradeBackup(writer, restarted);
             checkAsyncSchedule();
+            if (File.separatorChar == '\\') {
+                checkWindowsPaths();
+            }
+        }
+    }
+
+    private void checkWindowsPaths() throws Exception {
+        Method snapshot = BackupManager.class.getDeclaredMethod("writeDatabaseSnapshot", Path.class, Path.class);
+        snapshot.setAccessible(true);
+        Method verify = BackupManager.class.getDeclaredMethod("verifyDatabaseSnapshot", Path.class);
+        verify.setAccessible(true);
+
+        Path fixtureRoot = backups.getParent().toAbsolutePath();
+        // The published file fits SQLite's immutable open here, but the old stage exceeded the native limit.
+        Path nearBoundary = windowsDirectory(fixtureRoot, 220);
+        Path backup = nearBoundary.resolve("respawn-points-v1.11.4-SNAPSHOT.db");
+        callSnapshotMethod(snapshot, database, backup);
+        require(rows(backup).equals(List.of("committed before backup", "committed after backup",
+                        "committed after restart", "committed after version change")),
+                "the short same-directory stage captured committed WAL rows near the native path limit");
+        callSnapshotMethod(verify, backup);
+        try (var files = Files.list(nearBoundary)) {
+            require(files.toList().equals(List.of(backup)), "only the final backup remains after publication");
+        }
+
+        Path tooDeep = windowsDirectory(fixtureRoot, 270);
+        Path blockedBackup = tooDeep.resolve("backup.db");
+        requireSqlitePathFailure(snapshot, "SQLite VACUUM INTO", tooDeep.resolve(".db-"), database, blockedBackup);
+        try (var files = Files.list(tooDeep)) {
+            require(files.findAny().isEmpty(), "native stage failure left no backup, stage or sidecars");
+        }
+
+        Path blockedSource = Files.copy(backup, tooDeep.resolve("source.db"));
+        Path missingBackup = nearBoundary.resolve("missing.db");
+        requireSqlitePathFailure(snapshot, "open SQLite source", blockedSource, blockedSource, missingBackup);
+        requireSqlitePathFailure(verify, "open immutable SQLite backup", blockedSource, blockedSource);
+        try (var files = Files.list(nearBoundary)) {
+            require(files.toList().equals(List.of(backup)), "native source failure removed the stage");
+        }
+    }
+
+    private static Path windowsDirectory(Path root, int length) throws IOException {
+        return Files.createDirectories(root.resolve("x".repeat(length - root.toString().length() - 1)));
+    }
+
+    private static void callSnapshotMethod(Method method, Path... paths) throws Exception {
+        try {
+            method.invoke(null, (Object[]) paths);
+        } catch (InvocationTargetException exception) {
+            if (exception.getCause() instanceof IOException failure) {
+                throw failure;
+            }
+            throw exception;
+        }
+    }
+
+    private static void requireSqlitePathFailure(Method method, String phase, Path path, Path... paths)
+            throws Exception {
+        try {
+            callSnapshotMethod(method, paths);
+            throw new AssertionError("Expected native SQLite failure during " + phase + " at " + path);
+        } catch (IOException expected) {
+            require(expected.getCause() instanceof SQLException && expected.getMessage().contains(phase)
+                            && expected.getMessage().contains(path.toString()),
+                    "expected SQLite phase and path in failure, got " + expected);
         }
     }
 
@@ -187,7 +254,8 @@ public final class DatabaseBackupChecks {
     private static List<String> rows(Path path) throws SQLException {
         require(Files.isRegularFile(path), "expected a published database at " + path);
         require(Files.notExists(path.resolveSibling(path.getFileName() + "-wal")), "backup is standalone");
-        try (var connection = open(path);
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + path.toUri().toASCIIString()
+                + "?mode=ro&immutable=1");
              var statement = connection.createStatement();
              var result = statement.executeQuery("SELECT name FROM player_beds ORDER BY id")) {
             List<String> values = new ArrayList<>();

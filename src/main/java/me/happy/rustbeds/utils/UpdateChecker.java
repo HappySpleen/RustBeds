@@ -151,13 +151,12 @@ public class UpdateChecker implements Listener {
 
     private UpdateCheckerSettings readSettings() {
         boolean enabled = plugin.getConfig().getBoolean("update-checker.enabled", true);
-        boolean notifyAdmins = plugin.getConfig().getBoolean("update-checker.notify-admins", true);
         String project = plugin.getConfig().getString("update-checker.modrinth-project", DEFAULT_PROJECT_SLUG);
         if (project == null || project.isBlank()) {
             project = DEFAULT_PROJECT_SLUG;
         }
 
-        return new UpdateCheckerSettings(enabled, notifyAdmins, project.trim(),
+        return new UpdateCheckerSettings(enabled, project.trim(),
                 plugin.getPluginMeta().getVersion(), plugin.getPluginFileName());
     }
 
@@ -421,7 +420,7 @@ public class UpdateChecker implements Listener {
         }
     }
 
-    private record UpdateCheckerSettings(boolean enabled, boolean notifyAdmins, String project, String currentVersion,
+    private record UpdateCheckerSettings(boolean enabled, String project, String currentVersion,
             String currentFileName) {
     }
 

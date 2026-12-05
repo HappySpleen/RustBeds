@@ -4,6 +4,7 @@ import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
 
 import java.io.Serializable;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
@@ -100,45 +101,49 @@ public class PlayerBedsData implements Serializable {
     }
 
     public boolean setPrimaryBed(String bedUUID) {
-        if (!bedData.containsKey(bedUUID)) {
+        if (bedData.get(bedUUID) == null) {
             return false;
         }
-
-        clearPrimaryBeds();
-        BedData primaryBed = bedData.get(bedUUID);
-        if (primaryBed == null) {
-            return false;
-        }
-
-        primaryBed.setPrimary(true);
+        applyPrimarySelection(bedUUID);
         return true;
     }
 
     public boolean normalizePrimaryBeds() {
-        boolean primaryFound = false;
-        boolean changed = false;
-        for (BedData value : bedData.values()) {
-            if (value == null || !value.isPrimary()) {
-                continue;
-            }
-
-            if (!primaryFound) {
-                primaryFound = true;
-                continue;
-            }
-
-            value.setPrimary(false);
-            changed = true;
-        }
-
-        return changed;
+        return applyPrimarySelection(flaggedPrimaryPointId());
     }
 
     public boolean normalizePrimarySelection() {
-        boolean changed = normalizePrimaryBeds();
-        if (!hasPrimaryBed()) {
-            assignPrimaryIfNeeded();
-            changed = hasPrimaryBed() || changed;
+        return applyPrimarySelection(primaryPointId());
+    }
+
+    public String primaryPointId() {
+        String flagged = flaggedPrimaryPointId();
+        if (flagged != null) {
+            return flagged;
+        }
+        return bedData.entrySet().stream()
+                .filter(entry -> entry.getKey() != null && entry.getValue() != null)
+                .min(Comparator.comparing((Map.Entry<String, BedData> entry) -> entry.getValue().getSortKey(),
+                                String.CASE_INSENSITIVE_ORDER)
+                        .thenComparing(Map.Entry::getKey))
+                .map(Map.Entry::getKey).orElse(null);
+    }
+
+    private String flaggedPrimaryPointId() {
+        return bedData.entrySet().stream()
+                .filter(entry -> entry.getKey() != null && entry.getValue() != null && entry.getValue().isPrimary())
+                .map(Map.Entry::getKey).min(String::compareTo).orElse(null);
+    }
+
+    private boolean applyPrimarySelection(String selectedId) {
+        boolean changed = false;
+        for (var entry : bedData.entrySet()) {
+            BedData point = entry.getValue();
+            boolean primary = selectedId != null && selectedId.equals(entry.getKey());
+            if (point != null && point.isPrimary() != primary) {
+                point.setPrimary(primary);
+                changed = true;
+            }
         }
         return changed;
     }
@@ -191,33 +196,9 @@ public class PlayerBedsData implements Serializable {
         return false;
     }
 
-    private void clearPrimaryBeds() {
-        for (BedData value : bedData.values()) {
-            if (value != null) {
-                value.setPrimary(false);
-            }
-        }
-    }
-
     private void assignPrimaryIfNeeded() {
-        if (bedData.isEmpty() || hasPrimaryBed()) {
-            return;
-        }
-
-        Map.Entry<String, BedData> fallbackEntry = null;
-        for (Map.Entry<String, BedData> entry : bedData.entrySet()) {
-            if (entry.getValue() == null) {
-                continue;
-            }
-
-            if (fallbackEntry == null
-                    || entry.getValue().getSortKey().compareToIgnoreCase(fallbackEntry.getValue().getSortKey()) < 0) {
-                fallbackEntry = entry;
-            }
-        }
-
-        if (fallbackEntry != null && fallbackEntry.getValue() != null) {
-            fallbackEntry.getValue().setPrimary(true);
+        if (!hasPrimaryBed()) {
+            normalizePrimarySelection();
         }
     }
 

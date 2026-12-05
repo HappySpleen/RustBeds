@@ -275,14 +275,18 @@ public final class BackupManager {
             throw new IOException("Database source is not a regular file at " + source);
         }
         requireNoSidecars(backup);
-        AtomicFileWrite.replace(backup, staged -> {
+        // SQLite also needs room for a journal suffix when opening the stage.
+        AtomicFileWrite.replace(backup, ".db-", staged -> {
             // Let SQLite read a consistent view of the source, including committed WAL pages.
-            try (Connection database = openDatabase(source, "mode=rw");
-                 var snapshot = database.prepareStatement("VACUUM INTO ?")) {
-                snapshot.setString(1, staged.toString());
-                snapshot.execute();
+            try (Connection database = openDatabase(source, "mode=rw", "Could not open SQLite source")) {
+                try (var snapshot = database.prepareStatement("VACUUM INTO ?")) {
+                    snapshot.setString(1, sqliteFileUri(staged));
+                    snapshot.execute();
+                } catch (SQLException exception) {
+                    throw sqliteFailure("SQLite VACUUM INTO failed for stage", staged, exception);
+                }
             } catch (SQLException exception) {
-                throw new IOException("Could not snapshot " + source + ": " + exception.getMessage(), exception);
+                throw sqliteFailure("Could not close SQLite source", source, exception);
             }
 
             verifyDatabaseSnapshot(staged);
@@ -304,7 +308,7 @@ public final class BackupManager {
                 throw new IOException("Expected a complete SQLite file in rollback journal format");
             }
         }
-        try (Connection database = openDatabase(backup, "mode=ro&immutable=1");
+        try (Connection database = openDatabase(backup, "mode=ro&immutable=1", "Could not open immutable SQLite backup");
              var statement = database.createStatement();
              var result = statement.executeQuery("PRAGMA integrity_check")) {
             if (!result.next()) {
@@ -315,7 +319,7 @@ public final class BackupManager {
                 throw new IOException("SQLite integrity check failed: " + status);
             }
         } catch (SQLException exception) {
-            throw new IOException("Could not verify SQLite backup: " + exception.getMessage(), exception);
+            throw sqliteFailure("Could not run SQLite integrity check on backup", backup, exception);
         }
     }
 
@@ -328,8 +332,20 @@ public final class BackupManager {
         }
     }
 
-    private static Connection openDatabase(Path file, String options) throws SQLException {
-        return DriverManager.getConnection("jdbc:sqlite:" + file.toUri().toASCIIString() + "?" + options);
+    private static Connection openDatabase(Path file, String options, String phase) throws IOException {
+        try {
+            return DriverManager.getConnection("jdbc:sqlite:" + sqliteFileUri(file) + "?" + options);
+        } catch (SQLException exception) {
+            throw sqliteFailure(phase, file, exception);
+        }
+    }
+
+    private static String sqliteFileUri(Path file) {
+        return file.toUri().toASCIIString();
+    }
+
+    private static IOException sqliteFailure(String phase, Path file, SQLException exception) {
+        return new IOException(phase + " at " + file.toAbsolutePath() + ": " + exception.getMessage(), exception);
     }
 
     private void logBackupLocation(String label, Path backupFile) {

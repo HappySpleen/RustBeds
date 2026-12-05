@@ -4,6 +4,7 @@ import com.destroystokyo.paper.event.player.PlayerSetSpawnEvent;
 import io.papermc.paper.block.bed.BedEnterAction;
 import io.papermc.paper.block.bed.BedEnterProblem;
 import io.papermc.paper.block.bed.BedRuleResult;
+import me.happy.rustbeds.listeners.BedDestroyedListener;
 import me.happy.rustbeds.utils.BedsUtils;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
@@ -62,6 +63,8 @@ final class RegistrationInteractionChecks implements Listener {
             checks.checkBeds();
             checks.checkAnchors();
             checks.checkAtomicRegistration();
+            checks.checkReplacementAfterCaptureFailure(false, 372);
+            checks.checkReplacementAfterCaptureFailure(true, 376);
         } finally {
             plugin.getConfig().set("max-beds", maxBeds);
             HandlerList.unregisterAll(checks);
@@ -197,6 +200,63 @@ final class RegistrationInteractionChecks implements Listener {
         requireClaimed(anchorSpawn(player, anchor.getLocation()), "registration succeeds on retry");
         require(BedsUtils.getRespawnPointUuid(bed) != null && BedsUtils.getRespawnPointUuid(anchor) != null,
                 "successful retries save both registry entries");
+    }
+
+    private void checkReplacementAfterCaptureFailure(boolean anchor, int x) throws Exception {
+        Player oldOwner = actor(UUID.randomUUID());
+        Player newOwner = actor(UUID.randomUUID());
+        var store = plugin.getPlayerBedStore();
+        Block point = anchor ? chargedAnchor(x) : RegistrationQuotaProbe.placeBed(world, x);
+        Block placed = anchor ? point : point.getRelative(BlockFace.WEST);
+        register(oldOwner, placed, anchor);
+        String oldId = BedsUtils.getRespawnPointUuid(point);
+        require(oldId != null, "the original point was registered");
+
+        placed.setType(Material.AIR, false);
+        point.setType(Material.AIR, false);
+        var replaced = placed.getState();
+        if (anchor) {
+            chargedAnchor(x);
+        } else {
+            RegistrationQuotaProbe.placeBed(world, x);
+        }
+        var database = plugin.getDataFolder().toPath().resolve("respawn-points.db");
+        String registry = anchor ? "respawn_anchors" : "bed_blocks";
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + database); var statement = db.createStatement()) {
+            statement.executeUpdate("ALTER TABLE " + registry + " RENAME TO unavailable_registry");
+            try {
+                new BlockPlaceEvent(placed, replaced, placed.getRelative(BlockFace.DOWN), ItemStack.of(placed.getType()),
+                        newOwner, true, EquipmentSlot.HAND).callEvent();
+            } finally {
+                statement.executeUpdate("ALTER TABLE unavailable_registry RENAME TO " + registry);
+            }
+        }
+
+        var old = store.readOwnedPoint(oldOwner.getUniqueId(), oldId);
+        require(old != null && BedsUtils.verifyRespawnPoint(old, oldId) == BedsUtils.Presence.UNVERIFIABLE,
+                "recovering registry reads does not revive the unconfirmed old binding");
+        register(newOwner, placed, anchor);
+        require(store.readOwnedPoint(newOwner.getUniqueId(), oldId) == null
+                && BedsUtils.verifyRespawnPoint(old, oldId) == BedsUtils.Presence.UNVERIFIABLE,
+                "registration cannot claim or replace the binding before the recovery pass");
+
+        new BedDestroyedListener(plugin).retryDestroyedPoints();
+        require(store.readOwnedPoint(oldOwner.getUniqueId(), oldId) == null
+                && store.readPendingMessages(oldOwner.getUniqueId()).size() == 1,
+                "recovering the captured position removes the old identity and queues a notice");
+        register(newOwner, placed, anchor);
+        String newId = BedsUtils.getRespawnPointUuid(point);
+        require(newId != null && !oldId.equals(newId) && store.readOwnedPoint(newOwner.getUniqueId(), newId) != null,
+                "registration after a successful retry binds a new identity");
+    }
+
+    private void register(Player actor, Block point, boolean anchor) {
+        if (anchor) {
+            anchorClick(actor, point, EquipmentSlot.HAND).callEvent();
+            requireClaimed(anchorSpawn(actor, point.getLocation()), "a matched anchor suppresses vanilla spawn");
+        } else {
+            bedEnter(actor, point, BedRuleResult.ALLOWED).callEvent();
+        }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)

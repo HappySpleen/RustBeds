@@ -1,23 +1,38 @@
 package me.happy.rustbeds;
 
 import me.happy.rustbeds.gui.BedMenuEntry;
+import me.happy.rustbeds.gui.RespawnMenuHolder;
 import me.happy.rustbeds.gui.BedStatus;
+import me.happy.rustbeds.listeners.AdminBedsMenuHandler;
 import me.happy.rustbeds.listeners.RespawnMenuHandler;
 import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.PlayerBedsData;
 import me.happy.rustbeds.utils.BedsUtils;
+import me.happy.rustbeds.utils.PluginKeys;
 import me.happy.rustbeds.utils.PlayerUtils;
 import me.happy.rustbeds.utils.RespawnSafetyUtils;
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.OfflinePlayer;
+import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.block.data.type.RespawnAnchor;
 import org.bukkit.entity.Player;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.InventoryView;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.java.JavaPlugin;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -33,6 +48,7 @@ final class RespawnMenuBudgetChecks {
     static void run(RustBeds plugin, World world) throws Exception {
         verifyBoundedSearch(plugin, world);
         verifyPageAndSelectionReads(plugin, world);
+        verifyKnownPlayerReads(plugin, world);
     }
 
     private static void verifyBoundedSearch(RustBeds plugin, World world) {
@@ -85,6 +101,9 @@ final class RespawnMenuBudgetChecks {
         UUID playerId = UUID.randomUUID();
         Location standing = new Location(world, 408.5, 101, 8.5);
         var data = world.getPersistentDataContainer().getAdapterContext().newPersistentDataContainer();
+        var openInventory = new Inventory[1];
+        InventoryView view = (InventoryView) Proxy.newProxyInstance(InventoryView.class.getClassLoader(),
+                new Class<?>[] {InventoryView.class}, (proxy, method, args) -> openInventory[0]);
         Player player = (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[] {Player.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getUniqueId" -> playerId;
@@ -94,7 +113,16 @@ final class RespawnMenuBudgetChecks {
                     case "getPersistentDataContainer" -> data;
                     case "getEffectivePermissions" -> Set.of();
                     case "hasPermission" -> false;
-                    case "isOnline" -> true;
+                    case "isOnline", "isConnected" -> true;
+                    case "getOpenInventory" -> view;
+                    case "openInventory" -> {
+                        openInventory[0] = (Inventory) args[0];
+                        yield view;
+                    }
+                    case "closeInventory" -> {
+                        openInventory[0] = null;
+                        yield null;
+                    }
                     case "sendActionBar", "sendMessage" -> null;
                     default -> throw new UnsupportedOperationException(method.toString());
                 });
@@ -108,8 +136,10 @@ final class RespawnMenuBudgetChecks {
         require(primary != null, "registered a charged test anchor");
         var points = new PlayerBedsData();
         points.getPlayerBedData().put(primary, anchorData(world, "Point 000", 408, true));
+        String secondPoint = UUID.randomUUID().toString();
         for (int i = 1; i < 45; i++) {
-            points.getPlayerBedData().put(UUID.randomUUID().toString(), anchorData(world, "Point %03d".formatted(i),
+            String id = i == 1 ? secondPoint : UUID.randomUUID().toString();
+            points.getPlayerBedData().put(id, anchorData(world, "Point %03d".formatted(i),
                     408, false));
         }
         require(plugin.getPlayerBedStore().savePlayerBeds(playerId, points), "saved one page of test metadata");
@@ -120,6 +150,11 @@ final class RespawnMenuBudgetChecks {
         getSelected.setAccessible(true);
         var getPrimary = RespawnMenuHandler.class.getDeclaredMethod("tryRespawnAtPrimaryBed", Player.class);
         getPrimary.setAccessible(true);
+        var getOwnerPage = AdminBedsMenuHandler.class.getDeclaredMethod("getOwnerBedPage", OfflinePlayer.class, int.class);
+        getOwnerPage.setAccessible(true);
+        var getOwnerEntry = AdminBedsMenuHandler.class.getDeclaredMethod("getOwnerBedEntry", OfflinePlayer.class,
+                String.class);
+        getOwnerEntry.setAccessible(true);
 
         try (var owned = new ReadCounter(plugin.getPlayerBedStore());
                 var registry = new ReadCounter(plugin.getRespawnAnchorStore())) {
@@ -128,13 +163,17 @@ final class RespawnMenuBudgetChecks {
                     && firstPage.getFirst().liveMaterial() == Material.RESPAWN_ANCHOR,
                     "verified row carried its observed charge and material");
             require(owned.count == 1 && registry.count == 45, "one page read one ownership snapshot and 45 registry rows");
+            owned.count = registry.count = 0;
+            require(entries(getOwnerPage.invoke(null, player, 0)).size() == 45
+                    && owned.count == 2 && registry.count == 45,
+                    "staff page read one ownership snapshot after checking the legacy marker");
             for (int i = 45; i < 90; i++) {
                 points.getPlayerBedData().put(UUID.randomUUID().toString(),
                         anchorData(world, "Point %03d".formatted(i), 408, false));
             }
             int unloadedX = 1_000_008;
-            points.getPlayerBedData().put(UUID.randomUUID().toString(),
-                    anchorData(world, "Point 090", unloadedX, false));
+            String coldId = UUID.randomUUID().toString();
+            points.getPlayerBedData().put(coldId, anchorData(world, "Point 090", unloadedX, false));
             require(plugin.getPlayerBedStore().savePlayerBeds(playerId, points), "saved three pages of test metadata");
             owned.count = registry.count = 0;
             require(entries(getPage.invoke(null, player, 0)).size() == 45 && owned.count == 1 && registry.count == 45,
@@ -143,9 +182,52 @@ final class RespawnMenuBudgetChecks {
 
             owned.count = registry.count = 0;
             var unresolved = entries(getPage.invoke(null, player, 2)).getFirst();
-            require(unresolved.status() == BedStatus.UNVERIFIABLE && unresolved.liveMaterial() == null
+            require(unresolved.status() == BedStatus.UNLOADED && unresolved.canVerifyPoint()
+                    && unresolved.liveMaterial() == null
                     && unresolved.maxCharges() == 0 && owned.count == 1 && registry.count == 0
                     && !world.isChunkLoaded(unloadedX >> 4, 0), "unloaded rows omitted live data without loading chunks");
+
+            for (int page = 0; page < 2; page++) {
+                owned.count = registry.count = 0;
+                var staffPage = entries(getOwnerPage.invoke(null, player, page));
+                require(staffPage.size() == 45 && staffPage.getFirst().displayName().equals("Point %03d".formatted(page * 45))
+                                && owned.count == 2 && registry.count == 45,
+                        "staff page reads scaled with the visible slots and kept global ordering");
+            }
+            owned.count = registry.count = 0;
+            var coldPage = entries(getOwnerPage.invoke(null, player, 2)).getFirst();
+            require(coldPage.uuid().equals(coldId) && coldPage.canVerifyPoint() && coldPage.liveMaterial() == null
+                            && owned.count == 2 && registry.count == 0 && !world.isChunkLoaded(unloadedX >> 4, 0),
+                    "cold staff page had a retryable row without a registry query or chunk load");
+
+            owned.count = registry.count = 0;
+            var selected = (BedMenuEntry) getOwnerEntry.invoke(null, player, primary);
+            require(selected.uuid().equals(primary) && selected.currentCharges() == 3
+                            && owned.count == 2 && registry.count == 1,
+                    "staff preview read only the selected named ownership and registry rows");
+            owned.count = registry.count = 0;
+            var cold = (BedMenuEntry) getOwnerEntry.invoke(null, player, coldId);
+            require(cold.status() == BedStatus.UNVERIFIABLE && cold.liveMaterial() == null && registry.count == 0
+                            && owned.count == 2 && !world.isChunkLoaded(unloadedX >> 4, 0),
+                    "staff preview did not load its selected cold chunk");
+            plugin.getLogger().info("ADMIN_PAGE_DB_READS=1 legacy marker + 1 snapshot + 45 registry queries");
+
+            var store = plugin.getPlayerBedStore();
+            owned.count = owned.selectedReads = owned.writes = owned.writtenRows = registry.count = 0;
+            require(store.renameOwnedPoint(playerId, secondPoint, "Budget rename") != null
+                            && owned.count == 1 && owned.selectedReads == 1 && owned.writes == 1
+                            && owned.writtenRows == 1 && registry.count == 0,
+                    "rename reads one selected row and writes that row once with 91 saved points");
+
+            owned.count = owned.selectedReads = owned.writes = owned.writtenRows = 0;
+            require(store.setPrimaryPoint(playerId, secondPoint) && owned.count == 1 && owned.selectedReads == 0
+                            && owned.writes == 2 && owned.writtenRows == 2 && registry.count == 0,
+                    "setting primary reads one ownership snapshot and writes only the two changed flags");
+            owned.writes = owned.writtenRows = 0;
+            require(store.setPrimaryPoint(playerId, secondPoint) && owned.writes == 0 && owned.writtenRows == 0,
+                    "setting the same primary does not execute any writes");
+            require(store.setPrimaryPoint(playerId, primary), "restored the live primary for timeout");
+            plugin.getLogger().info("RESPAWN_POINT_EDIT_DB_WRITES=1 rename + 2 primary flag updates");
 
             var config = plugin.getConfig();
             Object enabled = config.get("respawn-anchors-enabled");
@@ -154,16 +236,270 @@ final class RespawnMenuBudgetChecks {
                 owned.count = registry.count = 0;
                 getSelected.invoke(null, player, primary, false, false);
                 require(owned.count == 1 && registry.count == 1, "an unavailable selection checked just its own row");
-                owned.count = registry.count = 0;
+                owned.count = owned.writes = registry.count = 0;
                 getPrimary.invoke(null, player);
-                require(owned.count == 2 && registry.count == 1, "timeout checked only the primary point");
+                require(owned.count == 2 && registry.count == 1 && owned.writes == 0,
+                        "timeout checked only the primary point without writing");
             } finally {
                 config.set("respawn-anchors-enabled", enabled);
             }
+            verifyListRefresh(plugin, world, player, points, openInventory, owned, registry);
         }
     }
 
-    private static BedData anchorData(World world, String name, int x, boolean primary) {
+    private static BedStatus menuStatus(ItemStack item) {
+        return BedStatus.valueOf(item.getItemMeta().getPersistentDataContainer()
+                .get(PluginKeys.menuStatus(), PersistentDataType.STRING));
+    }
+
+    private static void verifyListRefresh(RustBeds plugin, World world, Player player, PlayerBedsData points,
+            Inventory[] openInventory, ReadCounter owned, ReadCounter anchors) throws Exception {
+        String bedId = UUID.randomUUID().toString();
+        var bed = RegistrationQuotaProbe.placeBed(world, 440);
+        world.getChunkAt(bed.getX() >> 4, -1);
+        plugin.getBedBlockStore().bind(world.key(), bed.getX(), bed.getY(), bed.getZ(), bedId);
+        var savedBed = new BedData(BedData.RespawnPointType.BED, "Point 002", Material.RED_BED,
+                "440:100:0", "440.5:100.5625:0.5", world.getName(), 0L, false);
+        points.getPlayerBedData().entrySet().removeIf(row -> row.getValue().getBedName().equals("Point 002"));
+        points.getPlayerBedData().put(bedId, savedBed);
+        var store = plugin.getPlayerBedStore();
+        require(store.savePlayerBeds(player.getUniqueId(), points), "saved the refresh budget page");
+
+        var blockReads = new AtomicInteger();
+        World observed = (World) Proxy.newProxyInstance(World.class.getClassLoader(), new Class<?>[] {World.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("equals")) {
+                        return args[0] == proxy || args[0] == world;
+                    }
+                    if (method.getName().equals("getBlockAt")) {
+                        blockReads.incrementAndGet();
+                    }
+                    return invoke(world, method, args);
+                });
+        var serverField = Bukkit.class.getDeclaredField("server");
+        serverField.setAccessible(true);
+        Server server = Bukkit.getServer();
+        var observedServer = (Server) Proxy.newProxyInstance(Server.class.getClassLoader(), new Class<?>[] {Server.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("getWorld") && world.getName().equals(args[0])) {
+                        return observed;
+                    }
+                    if (method.getName().equals("getPlayer") && player.getUniqueId().equals(args[0])) {
+                        return player;
+                    }
+                    return invoke(server, method, args);
+                });
+        var sessionField = RespawnMenuHandler.class.getDeclaredField("ACTIVE_SESSIONS");
+        sessionField.setAccessible(true);
+        var sessions = (java.util.Map<?, ?>) sessionField.get(null);
+        var slotWrites = new AtomicInteger();
+        var anchor = world.getBlockAt(408, 100, 8);
+        var obstruction = anchor.getRelative(0, 1, 0);
+        var charge = (RespawnAnchor) anchor.getBlockData();
+        var config = plugin.getConfig();
+        Object radius = config.get(HORIZONTAL);
+        try (var beds = new ReadCounter(plugin.getBedBlockStore())) {
+            serverField.set(null, observedServer);
+            config.set(HORIZONTAL, 0);
+            RespawnMenuHandler.openManageMenu(player, 0);
+            Inventory inventory = openInventory[0];
+            var holder = (RespawnMenuHolder) inventory.getHolder(false);
+            var counted = (Inventory) Proxy.newProxyInstance(Inventory.class.getClassLoader(),
+                    new Class<?>[] {Inventory.class}, (proxy, method, args) -> {
+                        if (method.getName().equals("clear") || method.getName().equals("setItem")) {
+                            slotWrites.addAndGet(args == null ? inventory.getSize() : 1);
+                        }
+                        return invoke(inventory, method, args);
+                    });
+            holder.setInventory(counted);
+            openInventory[0] = counted;
+            var session = sessions.get(player.getUniqueId());
+            var refresh = RespawnMenuHandler.class.getDeclaredMethod("refreshOpenMenu", session.getClass());
+            refresh.setAccessible(true);
+            int bedSlot = -1;
+            for (int slot = 0; slot < 45; slot++) {
+                var item = inventory.getItem(slot);
+                if (bedId.equals(item.getItemMeta().getPersistentDataContainer()
+                        .get(PluginKeys.uuid(), PersistentDataType.STRING))) {
+                    bedSlot = slot;
+                    break;
+                }
+            }
+            require(bedSlot >= 0, "cooldown fixture was visible on page one");
+            for (int warmup = 0; warmup < 10; warmup++) {
+                refresh.invoke(null, session);
+            }
+            for (String scenario : List.of("stable", "charge", "obstruction", "cooldown")) {
+                long[] timings = new long[15];
+                int sql = 0;
+                int blocks = 0;
+                int writes = 0;
+                for (int sample = 0; sample < timings.length; sample++) {
+                    boolean changed = sample % 2 == 0;
+                    switch (scenario) {
+                        case "charge" -> {
+                            charge.setCharges(changed ? 2 : 3);
+                            anchor.setBlockData(charge, false);
+                        }
+                        case "obstruction" -> obstruction.setType(changed ? Material.STONE : Material.AIR, false);
+                        case "cooldown" -> {
+                            savedBed.setBedCooldown(changed ? System.currentTimeMillis() + 30_000L : 0L);
+                            require(store.savePlayerBeds(player.getUniqueId(), points), "saved changed cooldown");
+                        }
+                        default -> { }
+                    }
+                    owned.count = anchors.count = beds.count = 0;
+                    blockReads.set(0);
+                    slotWrites.set(0);
+                    long start = System.nanoTime();
+                    refresh.invoke(null, session);
+                    timings[sample] = System.nanoTime() - start;
+                    require(owned.count == 2 && anchors.count == 44 && beds.count == 1,
+                            "each refresh read a current ownership snapshot, invite count and visible-point identities");
+                    require(blockReads.get() >= 45 && !world.isChunkLoaded(1_000_008 >> 4, 0),
+                            "each refresh inspected only loaded points on its page");
+                    require(slotWrites.get() == (scenario.equals("stable") ? 0 : 1),
+                            "each refresh wrote exactly the slots with changed contents");
+                    sql += owned.count + anchors.count + beds.count;
+                    blocks += blockReads.get();
+                    writes += slotWrites.get();
+                    switch (scenario) {
+                        case "charge" -> require(inventory.getItem(0).getAmount() == (changed ? 2 : 3),
+                                "anchor charge refreshed in place");
+                        case "obstruction" -> require(inventory.getItem(0).getType() == Material.RESPAWN_ANCHOR
+                                        && menuStatus(inventory.getItem(0)) == (changed ? BedStatus.OBSTRUCTED
+                                                : BedStatus.AVAILABLE),
+                                "obstruction refreshed in place");
+                        case "cooldown" -> require(inventory.getItem(bedSlot).getType() == Material.RED_BED
+                                        && menuStatus(inventory.getItem(bedSlot)) == (changed ? BedStatus.COOLDOWN
+                                                : BedStatus.AVAILABLE),
+                                "cooldown refreshed in place");
+                        default -> { }
+                    }
+                }
+                Arrays.sort(timings);
+                plugin.getLogger().info("JAVA_LIST_REFRESH %s: %.1f SQL, %.1f block lookups, %.1f slot writes "
+                                .formatted(scenario, (double) sql / timings.length, (double) blocks / timings.length,
+                                        (double) writes / timings.length)
+                        + "per 20 ticks; median %.2f ms, p95 %.2f ms".formatted(
+                                timings[timings.length / 2] / 1_000_000.0, timings[timings.length - 1] / 1_000_000.0));
+                charge.setCharges(3);
+                anchor.setBlockData(charge, false);
+                obstruction.setType(Material.AIR, false);
+                refresh.invoke(null, session);
+            }
+
+            // The last-page refresh check uses a loaded row so it can run within one server tick.
+            String lastId = points.getPlayerBedData().entrySet().stream()
+                    .filter(row -> row.getValue().getBedName().equals("Point 090")).findFirst().orElseThrow().getKey();
+            points.getPlayerBedData().put(lastId, anchorData(world, "Point 090", 408, false));
+            require(store.savePlayerBeds(player.getUniqueId(), points), "saved the last-page refresh fixture");
+            RespawnMenuHandler.openManageMenu(player, 2);
+            Inventory lastPage = openInventory[0];
+            require(((RespawnMenuHolder) lastPage.getHolder(false)).getPage() == 2, "opened the last page");
+            points.getPlayerBedData().remove(lastId);
+            require(store.savePlayerBeds(player.getUniqueId(), points), "removed the last row on page three");
+            refresh.invoke(null, session);
+            require(openInventory[0] != lastPage
+                            && ((RespawnMenuHolder) openInventory[0].getHolder(false)).getPage() == 1,
+                    "refresh reopened the last valid page after the current page disappeared");
+        } finally {
+            serverField.set(null, server);
+            config.set(HORIZONTAL, radius);
+            var cancel = RespawnMenuHandler.class.getDeclaredMethod("cancelSession", UUID.class);
+            cancel.setAccessible(true);
+            cancel.invoke(null, player.getUniqueId());
+            require(store.savePlayerBeds(player.getUniqueId(), null), "removed refresh budget ownership");
+        }
+    }
+
+    private static void verifyKnownPlayerReads(RustBeds plugin, World world) throws Exception {
+        var serverField = JavaPlugin.class.getDeclaredField("server");
+        serverField.setAccessible(true);
+        Server server = plugin.getServer();
+        var offline = new ArrayList<OfflinePlayer>();
+        var online = new ArrayList<Player>();
+        var nameReads = new AtomicInteger();
+        var scans = new AtomicInteger();
+        UUID owner = new UUID(0L, 200);
+        UUID existingOwner = new UUID(0L, 201);
+        String pointId = UUID.randomUUID().toString();
+        var points = new PlayerBedsData();
+        points.getPlayerBedData().put(pointId, anchorData(world, "Share candidate budget", 408, true));
+        var store = plugin.getPlayerBedStore();
+        require(store.savePlayerBeds(existingOwner, points), "saved the excluded existing owner");
+        for (int i = 0; i < 120; i++) {
+            UUID id = new UUID(0L, 200 + i);
+            // Exercise the case-insensitive name tie, its UUID tiebreaker, and online-first order.
+            String name = i == 2 ? "alpha" : i == 3 ? "ALPHA" : "Target %03d".formatted(119 - i);
+            Player candidate = rosterPlayer(id, name, i % 10 == 0, nameReads);
+            offline.add(candidate);
+            if (candidate.isOnline()) {
+                online.add(candidate);
+            }
+        }
+        offline.add(null);
+        var observed = (Server) Proxy.newProxyInstance(Server.class.getClassLoader(), new Class<?>[] {Server.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getOnlinePlayers" -> online;
+                    case "getOfflinePlayers" -> {
+                        scans.incrementAndGet();
+                        yield offline.toArray(OfflinePlayer[]::new);
+                    }
+                    default -> invoke(server, method, args);
+                });
+        serverField.set(plugin, observed);
+        UUID joined = new UUID(0L, 400);
+        try (var reads = new ReadCounter(store)) {
+            List<OfflinePlayer> expected = offline.stream()
+                    .filter(player -> player != null && !Set.of(owner, existingOwner).contains(player.getUniqueId()))
+                    .sorted(PlayerUtils.offlinePlayerListComparator()).toList();
+            int oldNameReads = nameReads.getAndSet(0);
+            var targets = PlayerUtils.getKnownPlayerTargets(owner, pointId);
+            require(targets.equals(expected) && targets.size() == 118
+                            && new HashSet<>(targets.stream().map(OfflinePlayer::getUniqueId).toList()).size() == 118,
+                    "known targets preserved ordering and offline eligibility, and deduplicated the online overlap");
+            require(reads.count == 1 && scans.get() == 1 && nameReads.get() == 118,
+                    "target view read one ownership exclusion, scanned once, and resolved each candidate name once");
+            require(targets.indexOf(offline.get(2)) + 1 == targets.indexOf(offline.get(3)),
+                    "case-insensitive name ties are ordered by UUID");
+            plugin.getLogger().info("KNOWN_PLAYER_TARGET_BUDGET=120 known players, 118 candidates, 1 roster scan, "
+                    + "1 owner query, name projections " + oldNameReads + " -> " + nameReads.get());
+
+            require(store.savePlayerBeds(joined, points), "saved a newly acquired point before the next view");
+            require(store.savePlayerBeds(existingOwner, null), "removed previous ownership before the next view");
+            Player newcomer = rosterPlayer(joined, "A newcomer", true, nameReads);
+            online.add(newcomer);
+            offline.add(rosterPlayer(new UUID(0L, 401), "A returning player", false, nameReads));
+            var refreshed = PlayerUtils.getKnownPlayerTargets(owner, pointId);
+            require(scans.get() == 2 && refreshed.stream().noneMatch(player -> player == newcomer)
+                            && refreshed.stream().anyMatch(player -> player.getUniqueId().equals(existingOwner))
+                            && refreshed.stream().anyMatch(player -> player.getName().equals("A returning player")),
+                    "the next view refreshed both the roster and existing ownership exclusions");
+        } finally {
+            serverField.set(plugin, server);
+            require(store.savePlayerBeds(existingOwner, null) && store.savePlayerBeds(joined, null),
+                    "removed target-budget fixture ownership");
+        }
+    }
+
+    private static Player rosterPlayer(UUID id, String name, boolean online, AtomicInteger nameReads) {
+        return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[] {Player.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getUniqueId" -> id;
+                    case "getName" -> {
+                        nameReads.incrementAndGet();
+                        yield name;
+                    }
+                    case "isOnline", "isConnected" -> online;
+                    case "hasPlayedBefore" -> true;
+                    case "getPlayer" -> null;
+                    case "equals" -> proxy == args[0];
+                    default -> throw new UnsupportedOperationException(method.toString());
+                });
+    }
+
+    static BedData anchorData(World world, String name, int x, boolean primary) {
         return new BedData(BedData.RespawnPointType.ANCHOR, name, Material.RESPAWN_ANCHOR,
                 x + ":100:8", (x + 0.5) + ":101:8.5", world.getName(), 0L, primary);
     }
@@ -183,26 +519,59 @@ final class RespawnMenuBudgetChecks {
         }
     }
 
-    private static final class ReadCounter implements AutoCloseable {
+    static final class ReadCounter implements AutoCloseable {
         private final Object store;
         private final Field field;
-        private final Connection connection;
-        private int count;
+        final Connection connection;
+        int count;
+        int selectedReads;
+        int writes;
+        private int writtenRows;
 
-        private ReadCounter(Object store) throws ReflectiveOperationException {
+        ReadCounter(Object store) throws ReflectiveOperationException {
             this.store = store;
             field = store.getClass().getDeclaredField("connection");
             field.setAccessible(true);
             connection = (Connection) field.get(store);
             var counting = Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] {Connection.class},
                     (proxy, method, args) -> {
-                        if (method.getName().equals("prepareStatement") && args[0] instanceof String sql
-                                && sql.stripLeading().startsWith("SELECT")) {
-                            count++;
+                        Object result = invoke(connection, method, args);
+                        if (method.getName().equals("prepareStatement") && args[0] instanceof String sql) {
+                            String query = sql.stripLeading();
+                            if (query.startsWith("SELECT")) {
+                                count++;
+                                if (query.contains("AND bed_uuid = ? COLLATE NOCASE")) {
+                                    selectedReads++;
+                                }
+                            } else if (query.startsWith("UPDATE player_beds") || query.startsWith("INSERT INTO player_beds")
+                                    || query.startsWith("DELETE FROM player_beds")) {
+                                return countWrites((PreparedStatement) result);
+                            }
                         }
-                        return invoke(connection, method, args);
+                        return result;
                     });
             field.set(store, counting);
+        }
+
+        private PreparedStatement countWrites(PreparedStatement statement) {
+            return (PreparedStatement) Proxy.newProxyInstance(PreparedStatement.class.getClassLoader(),
+                    new Class<?>[] {PreparedStatement.class}, (proxy, method, args) -> {
+                        Object result = invoke(statement, method, args);
+                        switch (method.getName()) {
+                            case "executeUpdate" -> {
+                                writes++;
+                                writtenRows += (int) result;
+                            }
+                            case "executeBatch" -> {
+                                for (int affected : (int[]) result) {
+                                    writes++;
+                                    writtenRows += affected;
+                                }
+                            }
+                            default -> { }
+                        }
+                        return result;
+                    });
         }
 
         @Override

@@ -6,14 +6,7 @@ import org.bukkit.Location;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.entity.Player;
 
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.DirectoryStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.time.Duration;
-import java.time.Instant;
-import java.time.LocalDate;
+import java.time.Clock;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
@@ -38,25 +31,34 @@ public final class AuditLog {
     private static final int DETAIL_LABEL_WIDTH = 15;
     private static final int DEFAULT_COORDINATE_DECIMALS = 2;
     private static final int MAX_COORDINATE_DECIMALS = 6;
+    private static volatile AuditLogWriter writer;
 
     private AuditLog() {
     }
 
     public static void initialize(RustBeds plugin) {
-        if (!isEnabled(plugin)) {
-            return;
+        boolean enabled = isEnabled(plugin);
+        if (enabled && writer == null) {
+            writer = new AuditLogWriter(plugin.getDataFolder().toPath().resolve("Logs"), plugin.getLogger(),
+                    Clock.systemUTC());
         }
+        if (writer != null) {
+            int retentionDays = Math.max(1, plugin.getConfig().getInt(CONFIG_RETENTION_DAYS_PATH,
+                    DEFAULT_RETENTION_DAYS));
+            writer.scheduleRetention(enabled, retentionDays);
+        }
+    }
 
-        try {
-            Files.createDirectories(logDirectory(plugin));
-            pruneOldLogs(plugin);
-        } catch (IOException exception) {
-            plugin.getLogger().warning("Could not initialize RustBeds audit logs: " + exception.getMessage());
+    public static void shutdown() {
+        AuditLogWriter activeWriter = writer;
+        writer = null;
+        if (activeWriter != null) {
+            activeWriter.shutdown();
         }
     }
 
     public static void logPlayerDeath(Player player, Location location) {
-        write("player", buildEntry("player_death", player, null, null, null, null, location));
+        write("player", "player_death", player, null, null, null, null, location);
     }
 
     public static void logPlayerRename(Player player, String pointUuid, BedData point, String oldName,
@@ -110,37 +112,35 @@ public final class AuditLog {
 
     private static void writePlayer(String action, Player actor, OfflinePlayer owner, OfflinePlayer target,
             String pointUuid, BedData point, String... details) {
-        write("player", buildEntry(action, actor, owner, target, pointUuid, point, null, details));
+        write("player", action, actor, owner, target, pointUuid, point, null, details);
     }
 
     private static void writeAdmin(String action, Player actor, OfflinePlayer owner, OfflinePlayer target,
             String pointUuid, BedData point, String... details) {
-        write("admin", buildEntry(action, actor, owner, target, pointUuid, point, null, details));
+        write("admin", action, actor, owner, target, pointUuid, point, null, details);
     }
 
-    private static void write(String logType, String entry) {
+    private static void write(String logType, String action, Player actor, OfflinePlayer owner, OfflinePlayer target,
+            String pointUuid, BedData point, Location eventLocation, String... details) {
+        AuditLogWriter activeWriter = writer;
         RustBeds plugin = RustBeds.getInstance();
-        if (!isEnabled(plugin)) {
+        if (activeWriter == null || !isEnabled(plugin)) {
             return;
         }
 
-        try {
-            Path directory = logDirectory(plugin);
-            Files.createDirectories(directory);
-            Files.writeString(directory.resolve(logFileName(logType)), entry + System.lineSeparator(),
-                    StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE,
-                    java.nio.file.StandardOpenOption.APPEND);
-        } catch (IOException exception) {
-            plugin.getLogger().warning("Could not write " + logType + " audit log: " + exception.getMessage());
-        }
+        ZonedDateTime now = ZonedDateTime.now().withNano(0);
+        String fileName = logType + "-audit-" + FILE_DATE_FORMATTER.format(now) + ".log";
+        String entry = buildEntry(auditLogSettings(plugin), now, action, actor, owner, target,
+                pointUuid, point, eventLocation, details);
+        activeWriter.append(fileName, entry + System.lineSeparator());
     }
 
-    private static String buildEntry(String action, Player actor, OfflinePlayer owner, OfflinePlayer target,
-            String pointUuid, BedData point, Location eventLocation, String... details) {
-        AuditLogSettings settings = auditLogSettings(RustBeds.getInstance());
+    private static String buildEntry(AuditLogSettings settings, ZonedDateTime now, String action, Player actor,
+            OfflinePlayer owner, OfflinePlayer target, String pointUuid, BedData point, Location eventLocation,
+            String... details) {
         Map<String, String> detailValues = detailsMap(details);
         String actionName = friendlyActionName(action);
-        String timestamp = TIMESTAMP_FORMATTER.format(ZonedDateTime.now().withNano(0));
+        String timestamp = TIMESTAMP_FORMATTER.format(now);
         String world = point == null ? null : point.getBedWorld();
         String blockLocation = point == null ? null : formatBlockLocation(point.getBedCoords());
         if (eventLocation != null) {
@@ -629,10 +629,6 @@ public final class AuditLog {
     }
 
     private static AuditLogSettings auditLogSettings(RustBeds plugin) {
-        if (plugin == null) {
-            return AuditLogSettings.defaults();
-        }
-
         return new AuditLogSettings(
                 auditFormat(plugin.getConfig().getString(CONFIG_FORMAT_PATH, "readable")),
                 plugin.getConfig().getBoolean(CONFIG_INCLUDE_UUIDS_PATH, true),
@@ -663,34 +659,6 @@ public final class AuditLog {
         return transferOwnership ? "give" : "share";
     }
 
-    private static Path logDirectory(RustBeds plugin) {
-        return plugin.getDataFolder().toPath().resolve("Logs");
-    }
-
-    private static String logFileName(String logType) {
-        return logType + "-audit-" + FILE_DATE_FORMATTER.format(LocalDate.now()) + ".log";
-    }
-
-    private static int retentionDays(RustBeds plugin) {
-        return Math.max(1, plugin.getConfig().getInt(CONFIG_RETENTION_DAYS_PATH, DEFAULT_RETENTION_DAYS));
-    }
-
-    private static void pruneOldLogs(RustBeds plugin) throws IOException {
-        Path directory = logDirectory(plugin);
-        if (!Files.isDirectory(directory)) {
-            return;
-        }
-
-        Instant cutoff = Instant.now().minus(Duration.ofDays(retentionDays(plugin)));
-        try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory, "*-audit-*.log")) {
-            for (Path path : stream) {
-                if (Files.isRegularFile(path) && Files.getLastModifiedTime(path).toInstant().isBefore(cutoff)) {
-                    Files.deleteIfExists(path);
-                }
-            }
-        }
-    }
-
     private enum AuditFormat {
         READABLE,
         JSON,
@@ -699,9 +667,6 @@ public final class AuditLog {
 
     private record AuditLogSettings(AuditFormat format, boolean includeUuids, boolean includeSpawnCoordinates,
                                     int coordinateDecimals, boolean divider) {
-        private static AuditLogSettings defaults() {
-            return new AuditLogSettings(AuditFormat.READABLE, true, true, DEFAULT_COORDINATE_DECIMALS, true);
-        }
     }
 
     private record AuditEvent(String timestamp, String action, String actionName, String summary, String actor,

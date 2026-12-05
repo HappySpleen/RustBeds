@@ -2,6 +2,7 @@ package me.happy.rustbeds.gui;
 
 import me.happy.rustbeds.gui.BedrockMenus.Delivery;
 import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
 import org.geysermc.api.connection.Connection;
 import org.geysermc.floodgate.api.FloodgateApi;
 import org.geysermc.geyser.api.GeyserApi;
@@ -161,8 +162,9 @@ record BedrockFormTransport(Class<?> apiType, Object api, UUID target, Runnable 
     }
 
     record Button(String text, String imagePath, Runnable action) {
-        Button(String text, Runnable action) {
-            this(text, null, action);
+        static Button choice(String text, String imagePath, Runnable action) {
+            // Let Bedrock apply its own text color for each button state.
+            return new Button(ChatColor.stripColor(text), imagePath, action);
         }
     }
 

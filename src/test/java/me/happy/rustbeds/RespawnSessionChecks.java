@@ -1,6 +1,8 @@
 package me.happy.rustbeds;
 
 import com.destroystokyo.paper.event.player.PlayerPostRespawnEvent;
+import me.happy.rustbeds.gui.AdminBedsMenuHolder;
+import me.happy.rustbeds.gui.BedrockMenus.Delivery;
 import me.happy.rustbeds.gui.RespawnMenuHolder;
 import me.happy.rustbeds.listeners.AdminBedsMenuHandler;
 import me.happy.rustbeds.listeners.BedMenuInputListener;
@@ -9,10 +11,12 @@ import me.happy.rustbeds.listeners.PlayerRespawnListener;
 import me.happy.rustbeds.listeners.RespawnMenuHandler;
 import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.PlayerBedsData;
+import me.happy.rustbeds.models.ShareInvite;
 import me.happy.rustbeds.utils.BedsUtils;
 import me.happy.rustbeds.utils.PendingSpawn;
 import me.happy.rustbeds.utils.PlayerUtils;
 import me.happy.rustbeds.utils.PluginKeys;
+import me.happy.rustbeds.utils.TeleportUtils;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
@@ -41,6 +45,7 @@ import org.bukkit.event.player.PlayerRespawnEvent.RespawnReason;
 import org.bukkit.event.player.PlayerToggleFlightEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryView;
+import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -55,23 +60,27 @@ import org.mvplugins.multiverse.core.world.options.ImportWorldOptions;
 import testsupport.floodgate.FormProbeProvider;
 import testsupport.floodgate.FormProbeProvider.SendFailure;
 
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.time.LocalDate;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
 import static me.happy.rustbeds.RegistrationQuotaProbe.require;
 
 /** Runs Java inventory and Bedrock form lifecycles using Paper's scheduler and simulated clients. */
 final class RespawnSessionChecks {
-    private static final int UNLOADED_POINT_X = 1_000_032;
+    private static final int CROSS_WORLD_POINT_X = 16_512;
+    private static final int COLD_INVITE_X = 16_384;
     private final JavaPlugin probe;
     private final RustBeds plugin;
     private final World world;
@@ -96,14 +105,28 @@ final class RespawnSessionChecks {
     private InventoryView reopenedManageView;
     private String selectedRowId;
     private TestPlayer snapshotViewer;
+    private TestPlayer crossWorldJava;
+    private TestPlayer crossWorldBedrock;
     private Block snapshotAnchor;
     private String snapshotAnchorId;
     private Object previousDetailsLayout;
+    private final List<ShareInvite> inviteRoster = new ArrayList<>();
+    private UUID coldInviteId;
+    private String coldInvitePoint;
+    private UUID coldInviteSender;
+    private Object previousSharing;
+    private Object previousExclusive;
     private World policyWorld;
     private String policyPointId;
     private byte[] savedPolicyConfig;
     private Form recoveredManageMenu;
     private int teleportsAfterDeliveryFailure;
+    private TestPlayer stalledRespawn;
+    private TestPlayer adminTarget;
+    private final Location coldSpawn;
+    private String adminColdPointId;
+    private int adminReturnCount;
+    private Form newerAdminForm;
 
     private RespawnSessionChecks(JavaPlugin probe, RustBeds plugin, World world) {
         this.probe = probe;
@@ -113,6 +136,7 @@ final class RespawnSessionChecks {
         respawns = new PlayerRespawnListener(plugin);
         menus = new RespawnMenuHandler(plugin);
         defaultSpawn = new Location(world, 128.5, 101, 8.5, 137.25f, -24.5f);
+        coldSpawn = new Location(world, 51_200.5, 101, 8.5, 137.25f, -24.5f);
         java = new TestPlayer(false);
         bedrock = new TestPlayer(true);
         menuViewer = new TestPlayer(false);
@@ -134,8 +158,11 @@ final class RespawnSessionChecks {
         try {
             var checks = new RespawnSessionChecks(probe, plugin, world);
             var steps = new ArrayDeque<>(List.of(
-                    new Step(2L, checks::clickNextManagePage),
-                    new Step(2L, checks::clickDisplayedPoint),
+                    new Step(2L, checks::openFirstManagePage),
+                    new Step(17L, checks::clickNextManagePage),
+                    new Step(2L, checks::renameDisplayedPoint),
+                    new Step(4L, checks::verifyOldRefreshSkipped),
+                    new Step(17L, checks::clickDisplayedPoint),
                     new Step(2L, checks::closeAndReopenManageMenu),
                     new Step(2L, checks::verifyReopenedManageMenu),
                     new Step(1L, checks::verifyManageClose),
@@ -172,6 +199,22 @@ final class RespawnSessionChecks {
                     new Step(2L, checks::verifyAnchorPreviewDetails),
                     new Step(2L, checks::selectStaleAnchorAction),
                     new Step(2L, checks::verifyStaleAnchorAction),
+                    new Step(2L, checks::prepareColdCrossWorldMenus),
+                    new Step(12L, checks::openColdCrossWorldMenus),
+                    new Step(110L, checks::verifyColdCrossWorldMenus),
+                    new Step(3L, checks::openLoadedInviteRoster),
+                    new Step(3L, checks::selectLoadedInvite),
+                    new Step(3L, checks::openLoadedInviteDetails),
+                    new Step(3L, checks::verifyLoadedInviteDetails),
+                    new Step(240L, checks::prepareColdInvite),
+                    new Step(3L, checks::openColdInviteList),
+                    new Step(3L, checks::dismissColdInvite),
+                    new Step(3L, checks::verifyDismissedColdInvite),
+                    new Step(3L, checks::selectColdInvite),
+                    new Step(260L, checks::invalidateColdInviteSelection),
+                    new Step(3L, checks::verifyInvalidatedColdInvite),
+                    new Step(110L, checks::acceptColdInvite),
+                    new Step(3L, checks::verifyColdInviteAccepted),
                     new Step(1L, checks::checkLegacyBedDestination),
                     new Step(6L, checks::startWorldPolicyMenus),
                     new Step(5L, checks::reloadWorldPolicy),
@@ -190,6 +233,20 @@ final class RespawnSessionChecks {
             steps.add(new Step(5L, checks::startDismissedDeathMenu));
             steps.add(new Step(5L, checks::dismissDeathMenu));
             steps.add(new Step(1L, checks::verifyDismissedDeathMenu));
+            steps.add(new Step(5L, checks::startColdRespawn));
+            steps.add(new Step(105L, checks::closeForColdTeleport));
+            steps.add(new Step(4L, checks::reconcileLatePaperArrival));
+            steps.add(new Step(4L, checks::startExceptionalPaperRecovery));
+            steps.add(new Step(4L, checks::failPaperRecovery));
+            steps.add(new Step(4L, checks::retryPaperRecovery));
+            steps.add(new Step(4L, checks::startPaperRecoveryToReplace));
+            steps.add(new Step(4L, checks::replacePendingDuringPaperMove));
+            steps.add(new Step(4L, checks::startCurrentStaffTeleport));
+            steps.add(new Step(105L, checks::verifyCurrentStaffTeleport));
+            steps.add(new Step(4L, checks::replaceStaffForm));
+            steps.add(new Step(4L, checks::verifyReplacedStaffForm));
+            steps.add(new Step(4L, checks::replaceJavaStaffInventory));
+            steps.add(new Step(4L, checks::verifyReplacedJavaStaffInventory));
             steps.add(new Step(4L, checks::startForDisable));
             steps.add(new Step(4L, checks::disableWithMenusOpen));
             steps.add(new Step(10L, checks::verifyDisabled));
@@ -199,17 +256,22 @@ final class RespawnSessionChecks {
         }
     }
 
-    private void clickNextManagePage() {
+    private void openFirstManagePage() {
+        for (int chunkZ = 0; chunkZ < 3; chunkZ++) {
+            world.addPluginChunkTicket(1024 >> 4, chunkZ, probe);
+        }
         var points = new PlayerBedsData();
         for (int index = 0; index < 46; index++) {
             points.getPlayerBedData().put(UUID.randomUUID().toString(),
-                    new BedData(BedData.RespawnPointType.BED, "Page fixture " + index, Material.RED_BED,
+                    new BedData(BedData.RespawnPointType.ANCHOR, "Page fixture " + index, Material.RESPAWN_ANCHOR,
                             "1024:100:" + index, "1025:100:" + index, world.getName(), 0L, false));
         }
         require(plugin.getPlayerBedStore().savePlayerBeds(menuViewer.id, points), "saved points for a two-page menu");
         RespawnMenuHandler.openManageMenu(menuViewer.player, 0);
         firstManagePage = menuViewer.view;
+    }
 
+    private void clickNextManagePage() {
         click(firstManagePage, 47);
         click(firstManagePage, 53);
         click(firstManagePage, 53);
@@ -217,14 +279,29 @@ final class RespawnSessionChecks {
         require(menuViewer.view == firstManagePage, "rapid clicks leave the original view open during the transaction");
     }
 
-    private void clickDisplayedPoint() {
+    private void renameDisplayedPoint() throws Exception {
         InventoryView secondPage = menuViewer.view;
         var holder = (RespawnMenuHolder) secondPage.getTopInventory().getHolder();
         require(secondPage != firstManagePage && holder.getPage() == 1, "only the first page transition ran");
-        var top = secondPage.getTopInventory();
-        selectedRowId = top.getItem(0).getItemMeta().getPersistentDataContainer()
+        selectedRowId = secondPage.getTopInventory().getItem(0).getItemMeta().getPersistentDataContainer()
                 .get(PluginKeys.uuid(), PersistentDataType.STRING);
-        require(selectedRowId != null, "the second page has a point ID");
+        require(selectedRowId != null
+                        && plugin.getPlayerBedStore().renameOwnedPoint(menuViewer.id, selectedRowId, "Renamed fixture") != null,
+                "changed the second page's row after the fresh page opened");
+    }
+
+    private void verifyOldRefreshSkipped() {
+        require(!displayedPointWasRenamed(), "the prior page's refresh did not poll the newly opened page");
+    }
+
+    private boolean displayedPointWasRenamed() {
+        return menuViewer.view.getTopInventory().getItem(0).getItemMeta().getDisplayName().contains("Renamed fixture");
+    }
+
+    private void clickDisplayedPoint() {
+        require(displayedPointWasRenamed(), "the new page refreshed after its own 20-tick interval");
+        InventoryView secondPage = menuViewer.view;
+        var top = secondPage.getTopInventory();
         click(firstManagePage, 49);
         click(secondPage, 0);
         top.setItem(0, firstManagePage.getTopInventory().getItem(0));
@@ -251,6 +328,9 @@ final class RespawnSessionChecks {
 
     private void verifyManageClose() {
         require(menuViewer.view.getTopInventory() == menuViewer.idleInventory, "the Close control runs on the next tick");
+        for (int chunkZ = 0; chunkZ < 3; chunkZ++) {
+            world.removePluginChunkTicket(1024 >> 4, chunkZ, probe);
+        }
         probe.getLogger().info("JAVA_MENU_CLICK_PROBE_PASSED");
     }
 
@@ -775,15 +855,11 @@ final class RespawnSessionChecks {
         plugin.getBedBlockStore().bind(world.key(), bed.getX(), bed.getY(), bed.getZ(), bedId);
         points.getPlayerBedData().put(bedId, new BedData(BedData.RespawnPointType.BED, "Snapshot bed",
                 Material.WHITE_BED, "154:100:0", "153.5:100.5625:0.5", world.getName(), 0L, true));
-        points.getPlayerBedData().put(UUID.randomUUID().toString(),
-                new BedData(BedData.RespawnPointType.ANCHOR, "Unloaded anchor", Material.RESPAWN_ANCHOR,
-                        UNLOADED_POINT_X + ":100:0", UNLOADED_POINT_X + ":101:0", world.getName(), 0L, false));
         require(store.savePlayerBeds(snapshotViewer.id, points), "saved the Bedrock snapshot fixtures");
 
         RespawnMenuHandler.openManageMenu(snapshotViewer.player, 0);
         require(snapshotButton("Snapshot bed").image().data().endsWith("bed_red"), "the list used verified bed color");
         require(snapshotButton("Snapshot anchor").image().data().endsWith("side3"), "the list used the observed charge");
-        require(snapshotButton("Unloaded anchor").image() == null, "the list omitted an unverified anchor texture");
 
         setSnapshotAnchorCharge(0);
         store.removeDestroyedPoint(bedId, false);
@@ -807,9 +883,7 @@ final class RespawnSessionChecks {
                 "details agreed on the latest charge, texture, and depleted status");
         String content = ChatColor.stripColor(details.content());
         require(content.contains("Snapshot bed") && content.contains("no longer exists")
-                && content.contains("Unloaded anchor") && content.contains("cannot be verified")
-                && !content.contains("Charges:") && !world.isChunkLoaded(UNLOADED_POINT_X >> 4, 0),
-                "replaced and unloaded points were listed without live appearance or chunk loading");
+                && !content.contains("Charges:"), "the replaced bed was listed without a live texture");
         setSnapshotAnchorCharge(2);
         forms.respond(snapshotViewer.id, details, "");
     }
@@ -860,6 +934,249 @@ final class RespawnSessionChecks {
         forms.respond(snapshotViewer.id, snapshotForm(), "");
         plugin.getConfig().set("bedrock-details-layout-pack", previousDetailsLayout);
         probe.getLogger().info("BEDROCK_POINT_SNAPSHOT_PROBE_PASSED");
+    }
+
+    private void openLoadedInviteRoster() throws Exception {
+        snapshotViewer = new TestPlayer(true);
+        previousSharing = plugin.getConfig().get("bed-sharing");
+        previousExclusive = plugin.getConfig().get("exclusive-bed");
+        previousDetailsLayout = plugin.getConfig().get("bedrock-details-layout-pack");
+        plugin.getConfig().set("bed-sharing", true);
+        plugin.getConfig().set("exclusive-bed", false);
+        plugin.getConfig().set("bedrock-details-layout-pack", false);
+        setSnapshotAnchorCharge(2);
+        String loadedPoint = BedsUtils.getRespawnPointUuid(snapshotAnchor);
+        require(loadedPoint != null, "a loaded anchor is available for invitation list checks");
+        var points = new PlayerBedsData();
+        points.getPlayerBedData().put(loadedPoint, new BedData(BedData.RespawnPointType.ANCHOR, "Invited anchor",
+                Material.RESPAWN_ANCHOR, "150:100:0", "151.5:101:0.5", world.getName(), 0L, true));
+        var store = plugin.getPlayerBedStore();
+        for (int index = 49; index >= 0; index--) {
+            UUID sender = UUID.randomUUID();
+            require(store.savePlayerBeds(sender, points), "saved a loaded invitation source");
+            var invite = store.createShareInvite(sender, "Roster %02d".formatted(index), snapshotViewer.id,
+                    "Request viewer", loadedPoint, false, System.currentTimeMillis() + 180_000L);
+            require(invite != null, "saved a roster invitation");
+            inviteRoster.add(invite);
+        }
+        try (var owned = new RespawnMenuBudgetChecks.ReadCounter(store);
+                var registry = new RespawnMenuBudgetChecks.ReadCounter(plugin.getRespawnAnchorStore())) {
+            RespawnMenuHandler.openPendingRequestsMenu(snapshotViewer.player);
+            var rows = snapshotForm().buttons().stream()
+                    .filter(button -> ChatColor.stripColor(button.text()).startsWith("From Roster ")).toList();
+            require(rows.size() == 45 && rows.getFirst() == snapshotButton("From Roster 00")
+                            && rows.getLast() == snapshotButton("From Roster 44")
+                            && rows.stream().allMatch(button -> button.image() == null),
+                    "ordered invitation rows omit source-point textures even when the source is loaded");
+            require(owned.count == 1 && owned.selectedReads == 0 && registry.count == 0,
+                    "opening the Bedrock requests page read invitations without reading or inspecting source points");
+            int currentReads = owned.count;
+            owned.count = 0;
+            var getEntry = RespawnMenuHandler.class.getDeclaredMethod("getInviteBedEntry", ShareInvite.class);
+            getEntry.setAccessible(true);
+            store.getPendingShareInvites(snapshotViewer.id);
+            for (ShareInvite invite : inviteRoster.subList(5, 50)) {
+                require(getEntry.invoke(null, invite) != null, "the previous per-row projection read a source");
+            }
+            require(owned.count == 46 && owned.selectedReads == 45 && registry.count == 45,
+                    "measured the previous loaded request page projection");
+            probe.getLogger().info("BEDROCK_INVITE_ROSTER_BUDGET=50 requests, 45 visible, "
+                    + owned.count + " -> " + currentReads + " SQLite reads, " + registry.count + " -> 0 registry reads");
+        }
+        selectSnapshotButton("Next page");
+    }
+
+    private void selectLoadedInvite() throws Exception {
+        require(snapshotButton("From Roster 45").image() == null && snapshotButton("From Roster 49").image() == null,
+                "the second invitation page retained its order and neutral rows");
+        setSnapshotAnchorCharge(4);
+        selectSnapshotButton("From Roster 49");
+    }
+
+    private void openLoadedInviteDetails() throws Exception {
+        require(snapshotButton("Shared respawn point").image().data().endsWith("side4"),
+                "selecting a request reads the current anchor charge and texture");
+        snapshotButton("Accept");
+        snapshotButton("Deny");
+        selectSnapshotButton("Shared respawn point");
+    }
+
+    private void verifyLoadedInviteDetails() throws Exception {
+        var details = snapshotForm();
+        require(details.buttons().isEmpty() && details.content().contains("Charges: 4/4")
+                        && details.content().contains("Roster 49"),
+                "selected invitation details include current charges and the sender");
+        var store = plugin.getPlayerBedStore();
+        for (ShareInvite invite : inviteRoster) {
+            require(store.deleteShareInvite(invite.inviteId(), snapshotViewer.id)
+                            && store.savePlayerBeds(invite.senderId(), null),
+                    "removed the invitation budget fixture");
+        }
+        forms.respond(snapshotViewer.id, details, "");
+        plugin.getConfig().set("bed-sharing", previousSharing);
+        plugin.getConfig().set("exclusive-bed", previousExclusive);
+        plugin.getConfig().set("bedrock-details-layout-pack", previousDetailsLayout);
+    }
+
+    private void prepareColdInvite() throws Exception {
+        snapshotViewer = new TestPlayer(true);
+        previousSharing = plugin.getConfig().get("bed-sharing");
+        previousExclusive = plugin.getConfig().get("exclusive-bed");
+        plugin.getConfig().set("bed-sharing", true);
+        plugin.getConfig().set("exclusive-bed", false);
+        coldInviteSender = UUID.randomUUID();
+        coldInvitePoint = UUID.randomUUID().toString();
+        for (int x = COLD_INVITE_X - 1; x <= COLD_INVITE_X; x++) {
+            world.getBlockAt(x, 99, 0).setType(Material.STONE, false);
+        }
+        world.getBlockAt(COLD_INVITE_X + 1, 100, 0).setType(Material.STONE, false);
+        var bed = RegistrationQuotaProbe.placeBed(world, COLD_INVITE_X);
+        plugin.getBedBlockStore().bind(world.key(), bed.getX(), bed.getY(), bed.getZ(), coldInvitePoint);
+        var saved = new PlayerBedsData();
+        saved.getPlayerBedData().put(coldInvitePoint, new BedData(BedData.RespawnPointType.BED, "Cross-border bed",
+                Material.WHITE_BED, COLD_INVITE_X + ":100:0", (COLD_INVITE_X + 1.5) + ":101:0.5",
+                world.getName(), 0L, true));
+        var store = plugin.getPlayerBedStore();
+        require(store.savePlayerBeds(coldInviteSender, saved), "saved the cold invite source");
+        var invite = store.createShareInvite(coldInviteSender, "Cold sender", snapshotViewer.id, "Cold recipient",
+                coldInvitePoint, false, System.currentTimeMillis() + 180_000);
+        require(invite != null, "created a share invite for the cold source");
+        coldInviteId = invite.inviteId();
+        world.unloadChunkRequest(COLD_INVITE_X >> 4, 0);
+        world.unloadChunkRequest((COLD_INVITE_X - 1) >> 4, 0);
+    }
+
+    private void openColdInviteList() throws Exception {
+        RespawnMenuHandler.openPendingRequestsMenu(snapshotViewer.player);
+        selectColdInvite();
+    }
+
+    private void prepareColdCrossWorldMenus() throws Exception {
+        var nether = Bukkit.getWorlds().stream()
+                .filter(candidate -> candidate.getEnvironment() == World.Environment.NETHER)
+                .findFirst().orElseThrow();
+        var store = plugin.getPlayerBedStore();
+        int x = CROSS_WORLD_POINT_X;
+        var bed = RegistrationQuotaProbe.placeBed(world, x);
+        String bedId = UUID.randomUUID().toString();
+        plugin.getBedBlockStore().bind(world.key(), bed.getX(), bed.getY(), bed.getZ(), bedId);
+        var saved = new PlayerBedsData();
+        saved.getPlayerBedData().put(bedId, new BedData(BedData.RespawnPointType.BED, "Cross-world bed",
+                Material.WHITE_BED, x + ":100:0", (x + 0.5) + ":100.5625:0.5", world.getName(), 0L, true));
+
+        var anchor = world.getBlockAt(x + 8, 100, 8);
+        var anchorData = (RespawnAnchor) Bukkit.createBlockData(Material.RESPAWN_ANCHOR);
+        anchorData.setCharges(3);
+        anchor.setBlockData(anchorData, false);
+        var owner = new TestPlayer(false);
+        owner.location = anchor.getLocation().add(1, 1, 0);
+        PlayerUtils.registerRespawnPoint(owner.player, anchor, BedData.RespawnPointType.ANCHOR);
+        String anchorId = BedsUtils.getRespawnPointUuid(anchor);
+        require(anchorId != null, "registered a charged Overworld anchor");
+        saved.getPlayerBedData().put(anchorId, new BedData(BedData.RespawnPointType.ANCHOR, "Cross-world anchor",
+                Material.RESPAWN_ANCHOR, (x + 8) + ":100:8", (x + 8.5) + ":101:8.5", world.getName(), 0L, false));
+
+        crossWorldJava = new TestPlayer(false);
+        crossWorldBedrock = new TestPlayer(true);
+        for (var viewer : List.of(crossWorldJava, crossWorldBedrock)) {
+            viewer.location = nether.getSpawnLocation();
+            require(store.savePlayerBeds(viewer.id, saved), "saved linked Overworld respawn points");
+        }
+        world.unloadChunkRequest(x >> 4, 0);
+        world.unloadChunkRequest((x - 1) >> 4, 0);
+    }
+
+    private void openColdCrossWorldMenus() {
+        require(!world.isChunkLoaded(CROSS_WORLD_POINT_X >> 4, 0)
+                && !world.isChunkLoaded((CROSS_WORLD_POINT_X - 1) >> 4, 0),
+                "the Overworld bed and anchor chunks started unloaded");
+        RespawnMenuHandler.openCommandMenu(crossWorldJava.player);
+        RespawnMenuHandler.openCommandMenu(crossWorldBedrock.player);
+    }
+
+    private void verifyColdCrossWorldMenus() {
+        var inventory = crossWorldJava.view.getTopInventory();
+        var bed = inventory.getItem(0);
+        var anchor = inventory.getItem(1);
+        require(bed != null && bed.getType() == Material.RED_BED, "Java displayed the actual unloaded bed color");
+        require(anchor != null && anchor.getType() == Material.RESPAWN_ANCHOR && anchor.getAmount() == 3,
+                "Java displayed the remote anchor with all three current charges as the stack count");
+
+        require(forms.currentForm(crossWorldBedrock.id) instanceof SimpleForm, "/beds opened the linked Bedrock list");
+        var form = (SimpleForm) forms.currentForm(crossWorldBedrock.id);
+        var bedButton = form.buttons().get(0);
+        var anchorButton = form.buttons().get(1);
+        require(bedButton.image() != null && bedButton.image().data().endsWith("bed_red"),
+                "Bedrock displayed the actual unloaded bed color");
+        require(anchorButton.image() != null && anchorButton.image().data().endsWith("side3")
+                        && anchorButton.text().contains("\nCharges: 3/4"),
+                "Bedrock displayed the matching remote anchor texture and charge count");
+        require(bedButton.text().contains("\nClick to manage this saved respawn point.")
+                        && form.buttons().stream().anyMatch(button -> button.text().equals(
+                                "Close menu\nClose the beds management menu.")),
+                "Bedrock retained the multiline management and close labels");
+        require(form.buttons().stream().allMatch(button -> button.text().equals(ChatColor.stripColor(button.text()))),
+                "Bedrock management choices use native button text colors");
+        for (var viewer : List.of(crossWorldJava, crossWorldBedrock)) {
+            menus.onQuit(new PlayerQuitEvent(viewer.player, (Component) null, PlayerQuitEvent.QuitReason.DISCONNECTED));
+        }
+    }
+
+    private void selectColdInvite() throws Exception {
+        require(snapshotButton("From Cold sender").image() == null && inviteChunksAreCold(),
+                "cold invite list omitted the stored color and left both bed chunks unloaded");
+        selectSnapshotButton("From Cold sender");
+    }
+
+    private void dismissColdInvite() throws Exception {
+        require(snapshotButton("Shared respawn point").image() == null && inviteChunksAreCold(),
+                "cold invite preview was neutral and did not request terrain");
+        snapshotButton("Accept");
+        snapshotButton("Deny");
+        snapshotButton("Back to points");
+        forms.respond(snapshotViewer.id, snapshotForm(), "");
+    }
+
+    private void verifyDismissedColdInvite() {
+        require(inviteChunksAreCold() && plugin.getPlayerBedStore().getShareInvite(coldInviteId) != null,
+                "dismissing the cold preview left both chunks unloaded and the invite pending");
+        RespawnMenuHandler.openPendingRequestsMenu(snapshotViewer.player);
+    }
+
+    private void invalidateColdInviteSelection() throws Exception {
+        selectSnapshotButton("Accept");
+        // Run after the form callback starts the request, before the asynchronous continuation.
+        Bukkit.getScheduler().runTask(probe, () -> RespawnMenuHandler.openPendingRequestsMenu(snapshotViewer.player));
+    }
+
+    private void verifyInvalidatedColdInvite() throws Exception {
+        var store = plugin.getPlayerBedStore();
+        require(store.getShareInvite(coldInviteId) != null
+                        && store.readOwnedPoint(snapshotViewer.id, coldInvitePoint) == null,
+                "replacing a form prevented its cold acceptance from changing ownership");
+        openColdInviteList();
+    }
+
+    private void acceptColdInvite() throws Exception {
+        require(inviteChunksAreCold() && snapshotButton("Shared respawn point").image() == null,
+                "the reopened invite still had an unverified preview");
+        selectSnapshotButton("Accept");
+    }
+
+    private void verifyColdInviteAccepted() throws Exception {
+        var store = plugin.getPlayerBedStore();
+        require(store.getShareInvite(coldInviteId) == null && store.readOwnedPoint(snapshotViewer.id, coldInvitePoint) != null,
+                "Bedrock acceptance loaded both bed halves and committed the selected share: "
+                        + snapshotViewer.messages);
+        snapshotButton("Bed 1");
+        forms.respond(snapshotViewer.id, snapshotForm(), "");
+        plugin.getConfig().set("bed-sharing", previousSharing);
+        plugin.getConfig().set("exclusive-bed", previousExclusive);
+    }
+
+    private boolean inviteChunksAreCold() {
+        return !world.isChunkLoaded(COLD_INVITE_X >> 4, 0)
+                && !world.isChunkLoaded((COLD_INVITE_X - 1) >> 4, 0);
     }
 
     private void setSnapshotAnchorCharge(int charges) {
@@ -1019,6 +1336,7 @@ final class RespawnSessionChecks {
         teleport.setAccessible(true);
         require((boolean) teleport.invoke(null, java.player, java.player, java.player, policyPointId, (Runnable) () -> {}),
                 "explicit admin teleport can bypass world filters");
+        AuditLogChecks.awaitWrites();
         var log = plugin.getDataFolder().toPath().resolve("Logs/admin-audit-" + LocalDate.now() + ".log");
         require(java.location.getWorld() == policyWorld
                         && Files.readString(log).contains("TELEPORT POINT (WORLD POLICY BYPASS)"),
@@ -1076,6 +1394,170 @@ final class RespawnSessionChecks {
         verifyDefaultArrival();
     }
 
+    private void startColdRespawn() {
+        require(!world.isChunkLoaded(coldSpawn.getBlockX() >> 4, coldSpawn.getBlockZ() >> 4),
+                "the Paper destination starts in an unloaded chunk");
+        stalledRespawn = new TestPlayer(false);
+        stalledRespawn.savePoint(0L);
+        stalledRespawn.delayAsyncTeleport = true;
+        stalledRespawn.respawn(true, coldSpawn);
+    }
+
+    private void closeForColdTeleport() {
+        require(stalledRespawn.hasMenu(), "the cold recovery test opened a death menu");
+        stalledRespawn.close(InventoryCloseEvent.Reason.PLAYER);
+    }
+
+    private void reconcileLatePaperArrival() {
+        stalledRespawn.assertHeld();
+        require(!stalledRespawn.hasMenu() && stalledRespawn.hasPendingSpawn() && stalledRespawn.asyncTeleports == 1
+                        && stalledRespawn.teleports == 0 && stalledRespawn.messages.stream().anyMatch(
+                                message -> message.contains("still pending")),
+                "unanswered Paper teleport left the closed sky menu in visible recovery");
+        RespawnMenuHandler.openCommandMenu(stalledRespawn.player);
+        require(!TeleportUtils.teleport(stalledRespawn.player, () -> defaultSpawn,
+                        outcome -> { throw new AssertionError("unexpected competing move"); }),
+                "other RustBeds teleports share the unanswered move reservation");
+        require(stalledRespawn.asyncTeleports == 1 && TeleportUtils.isInFlight(stalledRespawn.player),
+                "recovery retained the original cold move");
+        stalledRespawn.completeAsyncTeleport();
+        require(coldSpawn.equals(stalledRespawn.location) && !stalledRespawn.hasPendingSpawn(),
+                "late Paper success cleared only its pending spawn");
+        stalledRespawn.assertRestored();
+    }
+
+    private void startExceptionalPaperRecovery() {
+        PlayerUtils.writePendingSpawn(stalledRespawn.player, PendingSpawn.fromLocation(coldSpawn));
+        RespawnMenuHandler.openCommandMenu(stalledRespawn.player);
+    }
+
+    private void failPaperRecovery() {
+        require(stalledRespawn.asyncTeleports == 2, "second cold Paper move reached the async entry point");
+        stalledRespawn.asyncTeleport.completeExceptionally(new IllegalStateException("Injected Paper transport failure"));
+    }
+
+    private void retryPaperRecovery() {
+        require(stalledRespawn.hasPendingSpawn() && !TeleportUtils.isInFlight(stalledRespawn.player)
+                        && stalledRespawn.messages.stream().anyMatch(message -> message.contains("Could not reach")),
+                "terminal Paper exception released the move and kept the original pending spawn");
+        RespawnMenuHandler.openCommandMenu(stalledRespawn.player);
+    }
+
+    private void startPaperRecoveryToReplace() {
+        require(stalledRespawn.asyncTeleports == 3, "/beds dispatched a retry after the terminal exception");
+        stalledRespawn.completeAsyncTeleport();
+        require(!stalledRespawn.hasPendingSpawn(), "the Paper retry recovered the pending spawn");
+        startExceptionalPaperRecovery();
+    }
+
+    private void replacePendingDuringPaperMove() {
+        String replacement = PlayerUtils.writePendingSpawn(stalledRespawn.player, PendingSpawn.fromLocation(defaultSpawn));
+        stalledRespawn.completeAsyncTeleport();
+        require(replacement.equals(PlayerUtils.readPendingSpawn(stalledRespawn.player)),
+                "old Paper success preserved a newer pending destination");
+        RespawnMenuHandler.openCommandMenu(stalledRespawn.player);
+    }
+
+    private void startCurrentStaffTeleport() throws Exception {
+        require(defaultSpawn.equals(stalledRespawn.location) && !stalledRespawn.hasPendingSpawn(),
+                "the newer pending spawn remained recoverable");
+        adminTarget = new TestPlayer(false);
+        adminTarget.delayAsyncTeleport = true;
+        adminColdPointId = UUID.randomUUID().toString();
+        var points = new PlayerBedsData();
+        Block bed = RegistrationQuotaProbe.placeBed(world, 120);
+        plugin.getBedBlockStore().bind(world.key(), bed.getX(), bed.getY(), bed.getZ(), adminColdPointId);
+        points.getPlayerBedData().put(adminColdPointId, new BedData(BedData.RespawnPointType.BED, "Cold staff target",
+                Material.RED_BED, "120:100:0", "51200.5:101:8.5", world.getName(), 0L, false));
+        require(plugin.getPlayerBedStore().savePlayerBeds(adminTarget.id, points), "saved staff teleport fixture");
+        selectColdStaffTarget(bedrock);
+    }
+
+    private void verifyCurrentStaffTeleport() throws Exception {
+        require(adminTarget.asyncTeleports == 1 && forms.currentForm(bedrock.id) == null,
+                "accepted Bedrock response started exactly one cold staff move");
+        adminTarget.completeAsyncTeleport();
+        require(adminReturnCount == 1 && forms.currentForm(bedrock.id) instanceof SimpleForm,
+                "current Bedrock response returned to the action menu");
+        bedrock.messages.clear();
+        selectColdStaffTarget(bedrock);
+    }
+
+    private void replaceStaffForm() {
+        require(adminTarget.asyncTeleports == 2, "second Bedrock response started its own move");
+        require(bedrock.messages.stream().anyMatch(message -> message.contains("still pending"))
+                        && TeleportUtils.isInFlight(adminTarget.player) && forms.currentForm(bedrock.id) == null,
+                "staff timeout reported a pending move without treating it as failure or returning to the action menu");
+        AdminBedsMenuHandler.openOwnerMenu(bedrock.player, 0);
+        newerAdminForm = forms.currentForm(bedrock.id);
+        require(newerAdminForm instanceof SimpleForm, "replacement staff form opened before the result");
+    }
+
+    private void verifyReplacedStaffForm() throws Exception {
+        adminTarget.completeAsyncTeleport();
+        require(adminReturnCount == 1 && forms.currentForm(bedrock.id) == newerAdminForm,
+                "late result could not replace a newer Bedrock form");
+        selectColdStaffTarget(java);
+    }
+
+    private void replaceJavaStaffInventory() {
+        require(adminTarget.asyncTeleports == 3, "Java selection started another staff move");
+        previousView = java.open(Bukkit.createInventory(null, 9));
+    }
+
+    private void verifyReplacedJavaStaffInventory() throws Exception {
+        adminTarget.completeAsyncTeleport();
+        require(adminReturnCount == 1 && java.view == previousView, "staff result did not reopen stale Java inventory");
+        AuditLogChecks.awaitWrites();
+        var log = plugin.getDataFolder().toPath().resolve("Logs/admin-audit-" + LocalDate.now() + ".log");
+        var entries = Files.readString(log).split("--------------------------------------------------------------------------------");
+        var moves = Arrays.stream(entries).filter(entry -> entry.contains(adminColdPointId)).toList();
+        require(moves.size() == 3 && moves.stream().allMatch(entry -> entry.contains("TELEPORT POINT")
+                        && entry.contains(adminTarget.id.toString()))
+                        && moves.get(0).contains(bedrock.id.toString()) && moves.get(1).contains(bedrock.id.toString())
+                        && moves.get(2).contains(java.id.toString()),
+                "all confirmed staff moves retained their audit attribution");
+        forms.respond(bedrock.id, newerAdminForm, "");
+        java.close(InventoryCloseEvent.Reason.PLUGIN);
+    }
+
+    private void selectColdStaffTarget(TestPlayer admin) throws Exception {
+        var holder = new AdminBedsMenuHolder(admin.id, AdminBedsMenuHolder.ViewType.TELEPORT_TARGET_LIST, 0, 0,
+                adminTarget.id, adminColdPointId);
+        Inventory inventory = Bukkit.createInventory(holder, 54);
+        holder.setInventory(inventory);
+        var teleport = AdminBedsMenuHandler.class.getDeclaredMethod("teleportFromMenu", Player.class, Player.class,
+                OfflinePlayer.class, String.class, AdminBedsMenuHolder.class, Runnable.class);
+        teleport.setAccessible(true);
+        Runnable onSuccess = () -> {
+            adminReturnCount++;
+            AdminBedsMenuHandler.openActionMenu(admin.player, adminTarget.id, 0, adminColdPointId);
+        };
+        if (admin.usesBedrock) {
+            var item = new ItemStack(Material.PLAYER_HEAD);
+            item.editMeta(meta -> meta.displayName(Component.text("Probe teleport target")));
+            inventory.setItem(0, item);
+            var delivery = plugin.getBedrockMenus().open(admin.player, inventory, "Probe target list", 47, holder,
+                    slot -> null, () -> true, slot -> invokeStaffTeleport(teleport, admin, holder, onSuccess),
+                    () -> {}, false, null);
+            require(delivery == Delivery.SENT, "sent staff target form");
+            forms.respond(admin.id, forms.currentForm(admin.id), "0");
+        } else {
+            admin.open(inventory);
+            invokeStaffTeleport(teleport, admin, holder, onSuccess);
+        }
+    }
+
+    private void invokeStaffTeleport(Method teleport, TestPlayer admin, AdminBedsMenuHolder holder,
+            Runnable onSuccess) {
+        try {
+            require((boolean) teleport.invoke(null, admin.player, adminTarget.player, adminTarget.player,
+                    adminColdPointId, holder, onSuccess), "staff teleport dispatched for the selected target");
+        } catch (ReflectiveOperationException exception) {
+            throw new AssertionError(exception);
+        }
+    }
+
     private void verifyDisabled() {
         require(!plugin.isEnabled(), "actual plugin disable ran");
         verifyDefaultArrival();
@@ -1110,6 +1592,10 @@ final class RespawnSessionChecks {
         private float walkSpeed = 0.2f;
         private float flySpeed = 0.1f;
         private int teleports;
+        private int asyncTeleports;
+        private boolean delayAsyncTeleport;
+        private CompletableFuture<Boolean> asyncTeleport;
+        private Location asyncDestination;
         private PotionEffectType blockedEffectRemoval;
 
         private TestPlayer(boolean usesBedrock) {
@@ -1122,13 +1608,23 @@ final class RespawnSessionChecks {
         }
 
         private void respawn(boolean skyExpected) {
-            var starting = new PlayerRespawnEvent(player, defaultSpawn.clone(), false, false, false, RespawnReason.DEATH);
+            respawn(skyExpected, defaultSpawn);
+        }
+
+        private void respawn(boolean skyExpected, Location ground) {
+            var starting = new PlayerRespawnEvent(player, ground.clone(), false, false, false, RespawnReason.DEATH);
             respawns.onPlayerRespawn(starting);
             require(!protectedByMenu(), "protection starts after Paper resets the player");
             location = starting.getRespawnLocation().clone();
-            require((location.getY() > defaultSpawn.getY()) == skyExpected, "sky requires an available choice");
+            require((location.getY() > ground.getY()) == skyExpected, "sky requires an available choice");
             menus.onPostRespawn(new PlayerPostRespawnEvent(player, location.clone(),
                     false, false, false, RespawnReason.DEATH));
+        }
+
+        private void completeAsyncTeleport() {
+            require(asyncTeleport != null && !asyncTeleport.isDone(), "an async Paper move is pending");
+            location = asyncDestination;
+            asyncTeleport.complete(true);
         }
 
         private void quit() {
@@ -1228,6 +1724,16 @@ final class RespawnSessionChecks {
                             teleports++;
                             location = ((Location) args[0]).clone();
                             yield true;
+                        }
+                        case "teleportAsync" -> {
+                            asyncTeleports++;
+                            if (!delayAsyncTeleport) {
+                                yield CompletableFuture.completedFuture(player.teleport((Location) args[0]));
+                            }
+                            require(asyncTeleport == null || asyncTeleport.isDone(), "only one cold move per player");
+                            asyncDestination = ((Location) args[0]).clone();
+                            asyncTeleport = new CompletableFuture<>();
+                            yield asyncTeleport;
                         }
                         case "isInvulnerable" -> invulnerable;
                         case "setInvulnerable" -> { invulnerable = (boolean) args[0]; yield null; }

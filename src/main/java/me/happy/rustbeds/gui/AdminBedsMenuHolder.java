@@ -15,6 +15,7 @@ public final class AdminBedsMenuHolder implements InventoryHolder {
     private final boolean transferOwnership;
     private Inventory inventory;
     private boolean valid = true;
+    private long teleportSelection;
 
     public AdminBedsMenuHolder(UUID viewerId, ViewType viewType, int page, int contextPage, UUID ownerId,
             String bedUuid) {
@@ -70,6 +71,14 @@ public final class AdminBedsMenuHolder implements InventoryHolder {
 
     public void invalidate() {
         valid = false;
+    }
+
+    public long markTeleportSelection() {
+        return ++teleportSelection;
+    }
+
+    public boolean isCurrentTeleportSelection(long selection) {
+        return valid && selection == teleportSelection;
     }
 
     @Override

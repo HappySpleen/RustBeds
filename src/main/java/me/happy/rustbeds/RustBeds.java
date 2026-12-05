@@ -39,6 +39,7 @@ import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.logging.Level;
 import java.util.stream.Stream;
@@ -46,6 +47,7 @@ import java.util.stream.Stream;
 public final class RustBeds extends JavaPlugin {
     private static final int CURRENT_CONFIG_VERSION = 11;
     private static final String CONFIG_FILE_NAME = "config.yml";
+    private static final String DEFAULT_LANGUAGE = "enUS";
     private static final String LEGACY_PLUGIN_FOLDER_NAME = "MultipleBedSpawn";
     private static final String DATABASE_FILE_NAME = "respawn-points.db";
     private static final String FRESH_CONFIG_ON_VERSION_CHANGE_PATH = "backups.config.fresh-on-version-change";
@@ -123,7 +125,9 @@ public final class RustBeds extends JavaPlugin {
         getServer().getPluginManager().registerEvents(new RespawnMenuHandler(this), this);
         getServer().getPluginManager().registerEvents(new BedMenuInputListener(this), this);
         getServer().getPluginManager().registerEvents(new AdminBedsMenuHandler(this), this);
-        getServer().getPluginManager().registerEvents(new BedDestroyedListener(this), this);
+        var destructionListener = new BedDestroyedListener(this);
+        getServer().getPluginManager().registerEvents(destructionListener, this);
+        getServer().getScheduler().runTaskTimer(this, destructionListener::retryDestroyedPoints, 1L, 20L);
         getServer().getPluginManager().registerEvents(new PlayerGetsOnBedListener(this), this);
         getServer().getPluginManager().registerEvents(new RespawnAnchorListener(this), this);
         getServer().getPluginManager().registerEvents(new PlayerSetSpawnListener(this), this);
@@ -175,12 +179,12 @@ public final class RustBeds extends JavaPlugin {
 
     public String getMessages(String path) {
         RuntimeSettings active = settings;
-        return active == null ? null : active.messages().getString(path);
+        return active == null ? null : active.messages().get(path);
     }
 
     public String message(String path, String fallback) {
         String value = getMessages(path);
-        if (value == null || value.isBlank()) {
+        if (value == null) {
             value = fallback;
         }
         return ChatColor.translateAlternateColorCodes('&', value);
@@ -320,6 +324,7 @@ public final class RustBeds extends JavaPlugin {
             backupManager.stopScheduledDatabaseBackups();
         }
         RespawnMenuHandler.shutdown();
+        AuditLog.shutdown();
         if (updateChecker != null) {
             updateChecker.shutdown();
         }
@@ -343,20 +348,24 @@ public final class RustBeds extends JavaPlugin {
         if (!(config.get("lang") instanceof String lang) || !lang.matches("[A-Za-z]{4}")) {
             throw new IOException("lang in config.yml must be a bundled language code such as enUS");
         }
-        String resource = "languages/" + lang + ".yml";
+        Map<String, String> selected = loadLanguage(lang);
+        if (DEFAULT_LANGUAGE.equals(lang)) {
+            return new RuntimeSettings(config, Map.copyOf(selected));
+        }
+        Map<String, String> messages = loadLanguage(DEFAULT_LANGUAGE);
+        messages.putAll(selected);
+        return new RuntimeSettings(config, Map.copyOf(messages));
+    }
+
+    private Map<String, String> loadLanguage(String language) throws IOException {
+        String resource = "languages/" + language + ".yml";
         try (InputStream input = getResource(resource)) {
             if (input == null) {
-                throw new IOException("lang in config.yml selects an unavailable language " + lang
-                        + ". Choose a bundled language code such as enUS");
+                throw new IOException("RustBeds selected an unavailable language " + language
+                        + ". Check " + resource + " in the plugin JAR and lang in config.yml");
             }
             String content = decodeYaml(input.readAllBytes(), resource);
-            var values = RuntimeConfigValidation.readMapping(content, resource);
-            for (var entry : values.entrySet()) {
-                if (!(entry.getKey() instanceof String) || !(entry.getValue() instanceof String)) {
-                    throw new IOException(resource + " must contain text message entries. Try choosing enUS");
-                }
-            }
-            return new RuntimeSettings(config, parseConfig(content, resource));
+            return RuntimeConfigValidation.readLanguage(content, resource);
         }
     }
 
@@ -670,6 +679,6 @@ public final class RustBeds extends JavaPlugin {
         }
     }
 
-    private record RuntimeSettings(YamlConfiguration config, YamlConfiguration messages) {
+    private record RuntimeSettings(YamlConfiguration config, Map<String, String> messages) {
     }
 }

@@ -88,6 +88,16 @@ public final class RespawnSafetyUtils {
         if (!isUsableLocation(point)) {
             return null;
         }
+        RustBeds plugin = RustBeds.getInstance();
+        int margin = boundedHorizontalRadius(plugin == null ? DEFAULT_HORIZONTAL_RADIUS
+                : plugin.getSafeLocationHorizontalRadiusBlocks()) + 2;
+        return requestExistingChunks(point, margin);
+    }
+
+    static CompletableFuture<Void> requestExistingChunks(Location point, int margin) {
+        if (!isUsableLocation(point)) {
+            return null;
+        }
         World world = point.getWorld();
         int limit = (int) world.getWorldBorder().getMaxCenterCoordinate();
         int blockX = point.getBlockX();
@@ -95,9 +105,6 @@ public final class RespawnSafetyUtils {
         if (blockX < -limit || blockX > limit || blockZ < -limit || blockZ > limit) {
             return null;
         }
-        RustBeds plugin = RustBeds.getInstance();
-        int margin = boundedHorizontalRadius(plugin == null ? DEFAULT_HORIZONTAL_RADIUS
-                : plugin.getSafeLocationHorizontalRadiusBlocks()) + 2;
         List<CompletableFuture<Chunk>> requests = new ArrayList<>();
         for (int x = (blockX - margin) >> 4; x <= (blockX + margin) >> 4; x++) {
             for (int z = (blockZ - margin) >> 4; z <= (blockZ + margin) >> 4; z++) {

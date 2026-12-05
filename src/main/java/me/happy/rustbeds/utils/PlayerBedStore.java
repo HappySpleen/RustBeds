@@ -13,6 +13,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.persistence.PersistentDataType;
 
 import java.io.File;
+import java.io.IOException;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -20,6 +21,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -33,37 +37,61 @@ import java.util.UUID;
 public class PlayerBedStore implements AutoCloseable {
     private static final String DATABASE_FILE_NAME = "respawn-points.db";
     private static final String LEGACY_YAML_MIGRATED_KEY = "legacy-bed-ownership-yaml-migrated";
-    private static final String SELECT_OWNED_POINTS = "SELECT bed_uuid, respawn_point_type, bed_name, bed_material, "
-            + "bed_coords, bed_spawn_coords, bed_world, bed_cooldown, is_primary, shared_by_name "
-            + "FROM player_beds WHERE player_uuid = ?";
+    private static final String LEGACY_PLAYER_DISCOVERY_KEY = "legacy-player-discovery-complete";
+    private static final String POINT_COLUMNS = "bed_uuid, respawn_point_type, bed_name, bed_material, "
+            + "bed_coords, bed_spawn_coords, bed_world, bed_cooldown, is_primary, shared_by_name";
+    private static final String SELECT_OWNED_POINTS = "SELECT " + POINT_COLUMNS
+            + " FROM player_beds WHERE player_uuid = ?";
     private static final String INSERT_POINT = """
             INSERT INTO player_beds (player_uuid, bed_uuid, respawn_point_type, bed_name, bed_material,
                 bed_coords, bed_spawn_coords, bed_world, bed_cooldown, is_primary, shared_by_name)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """;
 
+    private static final String UPDATE_PRIMARY_FLAG = """
+            UPDATE player_beds SET is_primary = ?
+            WHERE player_uuid = ? AND bed_uuid = ? AND is_primary != ?
+            """;
+
     private final RustBeds plugin;
     private final File databaseFile;
+    private final DestroyedPointJournal destroyedPoints;
+    private final List<DestroyedPoint> unresolvedExplosionCaptures = new ArrayList<>();
 
     private Connection connection;
 
     public PlayerBedStore(RustBeds plugin) {
         this.plugin = plugin;
         this.databaseFile = new File(plugin.getDataFolder(), DATABASE_FILE_NAME);
+        this.destroyedPoints = new DestroyedPointJournal(databaseFile.toPath().resolveSibling("destroyed-points.pending"));
         reload();
+        discoverLegacyPlayers();
     }
 
     public synchronized void reload() {
         ensureConnection();
         initializeSchema();
-        Map<UUID, LegacyImportResult> failedPlayerImports = new LinkedHashMap<>();
-        for (OfflinePlayer player : plugin.getServer().getOfflinePlayers()) {
-            LegacyImportResult result = importLegacyBeds(player);
-            if (result.failed()) {
-                failedPlayerImports.put(player.getUniqueId(), result);
+        migrateLegacyOwnershipYaml();
+    }
+
+    private void discoverLegacyPlayers() {
+        try {
+            if (LegacyYaml.hasMarker(database(), LEGACY_PLAYER_DISCOVERY_KEY)) {
+                return;
             }
+            // Even a new database can be opening a world with PDC-only legacy saves.
+            boolean complete = true;
+            for (OfflinePlayer player : plugin.getServer().getOfflinePlayers()) {
+                if (importLegacyBeds(player).failed()) {
+                    complete = false;
+                }
+            }
+            if (complete) {
+                LegacyYaml.writeMarker(database(), LEGACY_PLAYER_DISCOVERY_KEY);
+            }
+        } catch (SQLException | RuntimeException exception) {
+            logSqlWarning("Could not complete legacy player discovery", exception);
         }
-        migrateLegacyOwnershipYaml(failedPlayerImports);
     }
 
     public synchronized LegacyImportResult importLegacyBeds(OfflinePlayer player) {
@@ -270,6 +298,38 @@ public class PlayerBedStore implements AutoCloseable {
         return readPointRows(playerId, null).valid();
     }
 
+    public synchronized Map<UUID, Integer> countValidOwnedPoints(List<UUID> owners) throws SQLException {
+        if (owners.isEmpty()) {
+            return Map.of();
+        }
+
+        // Ownership snapshots reject every spelling of a case-duplicate point UUID.
+        String sql = "SELECT player_uuid, " + POINT_COLUMNS + " FROM player_beds WHERE player_uuid IN ("
+                + String.join(", ", Collections.nCopies(owners.size(), "?")) + ")"
+                + " GROUP BY player_uuid, bed_uuid COLLATE NOCASE HAVING COUNT(*) = 1";
+        Map<UUID, Integer> counts = new HashMap<>();
+        try (PreparedStatement statement = database().prepareStatement(sql)) {
+            for (int index = 0; index < owners.size(); index++) {
+                statement.setString(index + 1, owners.get(index).toString());
+            }
+            try (ResultSet rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    String id = rows.getString("bed_uuid");
+                    if (!PlayerBedsData.isPointUuid(id)) {
+                        continue;
+                    }
+                    try {
+                        readPoint(rows);
+                    } catch (IllegalArgumentException exception) {
+                        continue;
+                    }
+                    counts.merge(UUID.fromString(rows.getString("player_uuid")), 1, Integer::sum);
+                }
+            }
+        }
+        return counts;
+    }
+
     private PointRows readPointRows(UUID playerId, String uuid) throws SQLException {
         String sql = uuid == null ? SELECT_OWNED_POINTS : SELECT_OWNED_POINTS + " AND bed_uuid = ? COLLATE NOCASE";
         return readPointRows(playerId, uuid, sql);
@@ -383,6 +443,7 @@ public class PlayerBedStore implements AutoCloseable {
             PointRows current = readPointRows(playerId, null);
             PlayerBedsData savedPoints = current.valid();
             String existingId = BedsUtils.readRespawnPointUuid(connection, point, anchor);
+            checkRespawnPointBinding(point, anchor, existingId);
             if (existingId != null && current.owns(existingId)) {
                 return RegistrationStatus.ALREADY_OWNED;
             }
@@ -489,6 +550,40 @@ public class PlayerBedStore implements AutoCloseable {
                 ? readPointRows(playerId, uuid).valid().getPlayerBedData().get(uuid) : null;
     }
 
+    public record PointRename(BedData point, String oldName) {}
+
+    public synchronized PointRename renameOwnedPoint(UUID playerId, String uuid, String name) throws SQLException {
+        return transaction(() -> {
+            BedData point = readOwnedPoint(playerId, uuid);
+            if (point == null) {
+                return null;
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "UPDATE player_beds SET bed_name = ? WHERE player_uuid = ? AND bed_uuid = ?")) {
+                statement.setString(1, name);
+                statement.setString(2, playerId.toString());
+                statement.setString(3, uuid);
+                if (statement.executeUpdate() != 1) {
+                    throw new SQLException("Could not rename point " + uuid + " for " + playerId);
+                }
+            }
+            String oldName = point.getBedName();
+            point.setBedName(name);
+            return new PointRename(point, oldName);
+        });
+    }
+
+    public synchronized boolean setPrimaryPoint(UUID playerId, String uuid) throws SQLException {
+        return transaction(() -> {
+            PlayerBedsData points = readPlayerBeds(playerId);
+            if (!points.hasBed(uuid)) {
+                return false;
+            }
+            updatePrimaryFlags(playerId, points, uuid);
+            return true;
+        });
+    }
+
     public synchronized String readPrimaryPointId(UUID playerId) throws SQLException {
         String sql = SELECT_OWNED_POINTS + """
                  AND is_primary = 1 AND NOT EXISTS (
@@ -497,20 +592,37 @@ public class PlayerBedStore implements AutoCloseable {
                     AND other.bed_uuid != player_beds.bed_uuid
                 )
                 """;
-        var primaries = readPointRows(playerId, null, sql).valid().getPlayerBedData();
-        if (!primaries.isEmpty()) {
-            return primaries.keySet().stream().min(String::compareTo).orElseThrow();
+        PlayerBedsData primaries = readPointRows(playerId, null, sql).valid();
+        if (primaries.getPlayerBedData().size() == 1) {
+            return primaries.primaryPointId();
         }
-        return transaction(() -> normalizeStoredPrimary(playerId).getPlayerBedData().entrySet().stream()
-                .filter(entry -> entry.getValue().isPrimary()).map(Map.Entry::getKey).findFirst().orElse(null));
+        return transaction(() -> normalizeStoredPrimary(playerId).primaryPointId());
     }
 
     private PlayerBedsData normalizeStoredPrimary(UUID playerId) throws SQLException {
         PlayerBedsData points = readPlayerBeds(playerId);
-        if (points.normalizePrimarySelection()) {
-            writePrimarySelection(playerId, points);
-        }
+        updatePrimaryFlags(playerId, points, points.primaryPointId());
         return points;
+    }
+
+    private void updatePrimaryFlags(UUID playerId, PlayerBedsData points, String selectedId) throws SQLException {
+        if (selectedId == null) {
+            return;
+        }
+        try (PreparedStatement statement = connection.prepareStatement(UPDATE_PRIMARY_FLAG)) {
+            statement.setString(2, playerId.toString());
+            for (var entry : points.getPlayerBedData().entrySet()) {
+                boolean primary = selectedId.equals(entry.getKey());
+                if (entry.getValue().isPrimary() == primary) {
+                    continue;
+                }
+                bindPrimaryFlag(statement, entry.getKey(), primary);
+                if (statement.executeUpdate() != 1) {
+                    throw new SQLException("Could not update primary flag for " + entry.getKey() + " for " + playerId);
+                }
+                entry.getValue().setPrimary(primary);
+            }
+        }
     }
 
     public synchronized BedData removePlayerBed(UUID playerId, String uuid) throws SQLException {
@@ -531,21 +643,150 @@ public class PlayerBedStore implements AutoCloseable {
 
     public synchronized Map<UUID, BedData> removeDestroyedPoint(String uuid, boolean anchor) throws SQLException {
         return transaction(() -> {
-            Map<UUID, BedData> removed = new LinkedHashMap<>();
-            for (UUID owner : getOwners(uuid)) {
-                BedData point = removeOwnership(owner, uuid);
-                if (point != null) {
-                    removed.put(owner, point);
-                }
-            }
-            deleteInvites("bed_uuid = ?", uuid);
+            Map<UUID, BedData> removed = removeDestroyedOwnership(uuid, anchor);
             clearRegistryUuid(uuid, anchor);
             return removed;
         });
     }
 
+    public record DestroyedPoint(RespawnPointPosition position, String uuid) {
+    }
+
+    public synchronized DestroyedPoint captureDestroyedPoint(Block block, boolean anchor) {
+        var position = RespawnPointPosition.of(block, anchor);
+        try {
+            String uuid = readRegistryBinding(position);
+            return uuid == null ? null : new DestroyedPoint(position, uuid);
+        } catch (SQLException exception) {
+            logSqlWarning("Could not capture respawn point binding at " + position, exception);
+            // A failed read is different from an empty registry position.
+            return new DestroyedPoint(position, null);
+        }
+    }
+
+    synchronized void checkRespawnPointBinding(Block block, boolean anchor, String uuid) throws SQLException {
+        var position = RespawnPointPosition.of(block, anchor);
+        if (destroyedPoints.blocks(position, uuid) || unresolvedExplosionCaptures.stream()
+                .anyMatch(point -> point.position().sameRegistryPosition(position))) {
+            throw new SQLException("Respawn point binding is awaiting destruction cleanup");
+        }
+    }
+
+    public synchronized void holdUnresolvedExplosionCaptures(Collection<DestroyedPoint> captures) {
+        unresolvedExplosionCaptures.addAll(captures);
+    }
+
+    public synchronized void releaseUnresolvedExplosionCaptures(Collection<DestroyedPoint> captures) {
+        captures.forEach(unresolvedExplosionCaptures::remove);
+    }
+
+    public synchronized void recordDestroyedPoints(Collection<DestroyedPoint> points) {
+        destroyedPoints.addAll(points);
+        saveDestroyedPointJournal();
+    }
+
+    public synchronized Map<UUID, List<PendingMessage>> retryDestroyedPoints() {
+        saveDestroyedPointJournal();
+        Map<UUID, List<PendingMessage>> committedNotices = new LinkedHashMap<>();
+        for (DestroyedPoint captured : destroyedPoints.snapshot()) {
+            try {
+                DestroyedPoint point = resolveDestroyedPoint(captured);
+                if (point != null) {
+                    removeDestroyedPoint(point).forEach((owner, notice) ->
+                            committedNotices.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(notice));
+                    destroyedPoints.remove(point);
+                }
+            } catch (SQLException | IOException | RuntimeException exception) {
+                logSqlWarning("Could not reconcile destroyed respawn point " + captured, exception);
+            }
+        }
+        saveDestroyedPointJournal();
+        return committedNotices;
+    }
+
+    private DestroyedPoint resolveDestroyedPoint(DestroyedPoint captured) throws SQLException, IOException {
+        if (captured.uuid() != null) {
+            return captured;
+        }
+        // Registration is blocked at an unresolved position. Save the identity before any destructive write,
+        // so a crash after commit can only replay this UUID, even if the position has since been registered again.
+        String uuid = readRegistryBinding(captured.position());
+        DestroyedPoint resolved = uuid == null ? null : new DestroyedPoint(captured.position(), uuid);
+        destroyedPoints.resolve(captured, resolved);
+        return resolved;
+    }
+
+    private String readRegistryBinding(RespawnPointPosition position) throws SQLException {
+        return position.anchor() ? RespawnAnchorStore.readAnchorUuid(database(), position.anchorLocationKey())
+                : BedBlockStore.readUuid(database(), position);
+    }
+
+    private void saveDestroyedPointJournal() {
+        try {
+            destroyedPoints.save();
+        } catch (IOException | SecurityException exception) {
+            logSqlWarning("Could not save destroyed respawn point journal", exception);
+        }
+    }
+
+    private Map<UUID, PendingMessage> removeDestroyedPoint(DestroyedPoint point) throws SQLException {
+        return transaction(() -> {
+            RespawnPointPosition position = point.position();
+            String uuid = point.uuid();
+            Map<UUID, BedData> removed = removeDestroyedOwnership(uuid, position.anchor());
+            if (position.anchor()) {
+                deleteMatchingRows("respawn_anchors", "location_key = ? AND anchor_uuid = ? COLLATE NOCASE",
+                        position.anchorLocationKey(), uuid);
+            } else {
+                deleteMatchingRows("bed_blocks", "world_key = ? AND x = ? AND y = ? AND z = ? AND bed_uuid = ? COLLATE NOCASE",
+                        position.world(), Integer.toString(position.x()), Integer.toString(position.y()),
+                        Integer.toString(position.z()), uuid);
+            }
+            // An active connection acknowledges its own row after sending, just like login delivery.
+            Map<UUID, PendingMessage> notices = new LinkedHashMap<>();
+            for (var entry : removed.entrySet()) {
+                String message = buildDestroyedMessage(entry.getValue(), position);
+                notices.put(entry.getKey(), insertPendingMessage(entry.getKey(), message));
+            }
+            return notices;
+        });
+    }
+
+    private Map<UUID, BedData> removeDestroyedOwnership(String uuid, boolean anchor) throws SQLException {
+        Map<UUID, BedData> removed = new LinkedHashMap<>();
+        for (UUID owner : readOwners(uuid, "SELECT player_uuid FROM player_beds WHERE bed_uuid = ? COLLATE NOCASE")) {
+            PlayerBedsData points = readPlayerBeds(owner);
+            String storedId = points.getPlayerBedData().keySet().stream().filter(uuid::equalsIgnoreCase)
+                    .findFirst().orElse(null);
+            BedData point = points.getPlayerBedData().get(storedId);
+            if (point != null && point.isRespawnAnchor() == anchor) {
+                removed.put(owner, removeOwnership(owner, points, storedId));
+            }
+        }
+        deleteInvites("bed_uuid = ? COLLATE NOCASE", uuid);
+        return removed;
+    }
+
+    private String buildDestroyedMessage(BedData point, RespawnPointPosition position) {
+        boolean anchor = point.isRespawnAnchor();
+        if (point.hasCustomName()) {
+            return ChatColor.RED + plugin.message(anchor ? "anchor-destroyed-message" : "bed-destroyed-message",
+                    anchor ? "Your saved respawn anchor {1} was destroyed and removed."
+                            : "Your saved bed {1} was destroyed and removed.")
+                    .replace("{1}", point.getBedName());
+        }
+        return ChatColor.RED + plugin.message(anchor ? "anchor-destroyed-message-location" : "bed-destroyed-message-location",
+                anchor ? "Your saved respawn anchor at {1} in {2} was destroyed and removed."
+                        : "Your saved bed at {1} in {2} was destroyed and removed.")
+                .replace("{1}", position.formatCoords())
+                .replace("{2}", position.worldName());
+    }
+
     private BedData removeOwnership(UUID playerId, String uuid) throws SQLException {
-        PlayerBedsData points = readPlayerBeds(playerId);
+        return removeOwnership(playerId, readPlayerBeds(playerId), uuid);
+    }
+
+    private BedData removeOwnership(UUID playerId, PlayerBedsData points, String uuid) throws SQLException {
         BedData removed = points.getPlayerBedData().get(uuid);
         if (removed != null) {
             points.removeBed(uuid);
@@ -567,20 +808,21 @@ public class PlayerBedStore implements AutoCloseable {
     }
 
     private void writePrimarySelection(UUID playerId, PlayerBedsData points) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("""
-                UPDATE player_beds SET is_primary = ?
-                WHERE player_uuid = ? AND bed_uuid = ? AND is_primary != ?
-                """)) {
+        try (PreparedStatement statement = connection.prepareStatement(UPDATE_PRIMARY_FLAG)) {
             statement.setString(2, playerId.toString());
             for (var entry : points.getPlayerBedData().entrySet()) {
-                int primary = entry.getValue().isPrimary() ? 1 : 0;
-                statement.setInt(1, primary);
-                statement.setString(3, entry.getKey());
-                statement.setInt(4, primary);
+                bindPrimaryFlag(statement, entry.getKey(), entry.getValue().isPrimary());
                 statement.addBatch();
             }
             statement.executeBatch();
         }
+    }
+
+    private static void bindPrimaryFlag(PreparedStatement statement, String uuid, boolean primary) throws SQLException {
+        int value = primary ? 1 : 0;
+        statement.setInt(1, value);
+        statement.setString(3, uuid);
+        statement.setInt(4, value);
     }
 
     private void clearRegistryUuid(String uuid, boolean anchor) throws SQLException {
@@ -713,8 +955,11 @@ public class PlayerBedStore implements AutoCloseable {
     }
 
     public synchronized Set<UUID> getOwners(String bedUuid) throws SQLException {
+        return readOwners(bedUuid, "SELECT player_uuid FROM player_beds WHERE bed_uuid = ?");
+    }
+
+    private Set<UUID> readOwners(String bedUuid, String sql) throws SQLException {
         Set<UUID> owners = new LinkedHashSet<>();
-        String sql = "SELECT player_uuid FROM player_beds WHERE bed_uuid = ?";
         try (PreparedStatement statement = database().prepareStatement(sql)) {
             statement.setString(1, bedUuid);
             try (ResultSet resultSet = statement.executeQuery()) {
@@ -780,13 +1025,16 @@ public class PlayerBedStore implements AutoCloseable {
         }
     }
 
-    private void insertPendingMessage(UUID playerId, String message) throws SQLException {
+    private PendingMessage insertPendingMessage(UUID playerId, String message) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "INSERT INTO pending_messages (player_uuid, message) VALUES (?, ?)")) {
+                "INSERT INTO pending_messages (player_uuid, message) VALUES (?, ?) RETURNING id")) {
             statement.setString(1, playerId.toString());
             statement.setString(2, message);
-            if (statement.executeUpdate() != 1) {
-                throw new SQLException("Could not insert pending message for " + playerId);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) {
+                    throw new SQLException("Could not insert pending message for " + playerId);
+                }
+                return new PendingMessage(rows.getLong("id"), message);
             }
         }
     }
@@ -1000,6 +1248,8 @@ public class PlayerBedStore implements AutoCloseable {
                     """);
             ensurePlayerBedsColumn(statement, "shared_by_name", "TEXT");
             statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_player_beds_bed_uuid ON player_beds (bed_uuid)");
+            statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_player_beds_bed_uuid_nocase "
+                    + "ON player_beds (bed_uuid COLLATE NOCASE)");
             statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_player_beds_player_uuid ON player_beds (player_uuid)");
             statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_player_beds_primary ON player_beds (player_uuid, bed_uuid) WHERE is_primary = 1");
             statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_player_beds_identity ON player_beds (player_uuid, bed_uuid COLLATE NOCASE)");
@@ -1010,6 +1260,9 @@ public class PlayerBedStore implements AutoCloseable {
                         message TEXT NOT NULL
                     )
                     """);
+            // SQLite orders each player's index entries by rowid, which is the notice ID.
+            statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_pending_messages_player_uuid "
+                    + "ON pending_messages (player_uuid)");
             statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS pending_share_invites (
                         invite_uuid TEXT PRIMARY KEY,
@@ -1027,6 +1280,10 @@ public class PlayerBedStore implements AutoCloseable {
                     + "ON pending_share_invites (target_uuid, expires_at)");
             statement.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_share_invites_unique "
                     + "ON pending_share_invites (sender_uuid, target_uuid, bed_uuid)");
+            statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_pending_share_invites_expires_at "
+                    + "ON pending_share_invites (expires_at)");
+            statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_pending_share_invites_bed_uuid_nocase "
+                    + "ON pending_share_invites (bed_uuid COLLATE NOCASE)");
             statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS meta (
                         key TEXT PRIMARY KEY,
@@ -1051,10 +1308,10 @@ public class PlayerBedStore implements AutoCloseable {
         }
     }
 
-    synchronized LegacyImportResult migrateLegacyOwnershipYaml(Map<UUID, LegacyImportResult> failedPlayerImports) {
+    synchronized LegacyImportResult migrateLegacyOwnershipYaml() {
         try {
             return LegacyYaml.migrate(database(), plugin.getDataFolder().toPath().resolve("bed-ownership.yml"),
-                    LEGACY_YAML_MIGRATED_KEY, root -> prepareLegacyOwnership(root, failedPlayerImports), this::close,
+                    LEGACY_YAML_MIGRATED_KEY, this::prepareLegacyOwnership, this::close,
                     plugin.getLogger());
         } catch (SQLException | RuntimeException exception) {
             logSqlWarning("Could not store legacy bed-ownership.yml", exception);
@@ -1062,22 +1319,33 @@ public class PlayerBedStore implements AutoCloseable {
         }
     }
 
-    private SqliteTransactions.Work<LegacyImportResult> prepareLegacyOwnership(Map<?, ?> root,
-            Map<UUID, LegacyImportResult> failedPlayerImports) {
+    private SqliteTransactions.Work<LegacyImportResult> prepareLegacyOwnership(Map<?, ?> root) {
         LegacyYaml.requireSections(root, "owners", "pending-removals", "pending-messages");
         LegacyYaml.section(root, "owners"); // The legacy reverse index is replaced by the authoritative player rows.
         var removals = readLegacyLists(LegacyYaml.section(root, "pending-removals"), true);
+        removals.values().removeIf(Set::isEmpty);
         var messages = readLegacyLists(LegacyYaml.section(root, "pending-messages"), false);
-        return () -> {
-            for (var removal : removals.entrySet()) {
-                LegacyImportResult failed = failedPlayerImports.get(removal.getKey());
-                if (failed != null && !removal.getValue().isEmpty()) {
-                    plugin.getLogger().warning("Deferred legacy ownership import because player data could not be "
-                            + "imported for " + removal.getKey());
-                    return failed;
-                }
+        Set<UUID> missingSources = new HashSet<>();
+        // Player import owns its own transaction. Resolve these UUIDs before the YAML transaction starts.
+        for (UUID playerId : removals.keySet()) {
+            LegacyImportResult result = importLegacyRemovalPlayer(playerId);
+            if (result.failed()) {
+                plugin.getLogger().warning("Deferred legacy ownership import because player data could not be "
+                        + "imported for " + playerId);
+                return () -> result;
             }
+            if (result == LegacyImportResult.SOURCE_MISSING) {
+                missingSources.add(playerId);
+            }
+        }
+        return () -> {
             for (var entry : removals.entrySet()) {
+                if (missingSources.contains(entry.getKey())) {
+                    // A later restore of the player save must not reintroduce a removed point.
+                    Set<String> unrecorded = new HashSet<>(entry.getValue());
+                    unrecorded.removeAll(previouslyImportedPoints(entry.getKey()));
+                    markImportedPoints(entry.getKey(), unrecorded);
+                }
                 applyLegacyRemovals(entry.getKey(), entry.getValue());
             }
             for (var entry : messages.entrySet()) {
@@ -1087,6 +1355,15 @@ public class PlayerBedStore implements AutoCloseable {
             }
             return LegacyImportResult.IMPORTED;
         };
+    }
+
+    private LegacyImportResult importLegacyRemovalPlayer(UUID playerId) {
+        try {
+            return importLegacyBeds(plugin.getServer().getOfflinePlayer(playerId));
+        } catch (RuntimeException exception) {
+            logSqlWarning("Could not resolve legacy player " + playerId, exception);
+            return LegacyImportResult.SOURCE_READ_FAILED;
+        }
     }
 
     private static Map<UUID, Set<String>> readLegacyLists(Map<?, ?> section, boolean removals) {

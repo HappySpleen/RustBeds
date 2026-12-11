@@ -127,6 +127,14 @@ final class RespawnSessionChecks {
     private String adminColdPointId;
     private int adminReturnCount;
     private Form newerAdminForm;
+    private Block strawMenuMat;
+    private String strawMenuId;
+    private TestPlayer strawJava;
+    private TestPlayer strawBedrock;
+    private TestPlayer strawRetry;
+    private TestPlayer staleStrawJava;
+    private TestPlayer staleStrawBedrock;
+    private Location strawDestination;
 
     private RespawnSessionChecks(JavaPlugin probe, RustBeds plugin, World world) {
         this.probe = probe;
@@ -142,6 +150,9 @@ final class RespawnSessionChecks {
         menuViewer = new TestPlayer(false);
         deliveryPlayer = new TestPlayer(true);
         clients = List.of(java, bedrock);
+    }
+
+    private void prepareOrdinaryBed() {
         var bed = RegistrationQuotaProbe.placeBed(world, 124);
         world.getBlockAt(125, 99, 0).setType(Material.STONE, false);
         world.addPluginChunkTicket(125 >> 4, -1, probe);
@@ -157,6 +168,7 @@ final class RespawnSessionChecks {
     static void run(JavaPlugin probe, RustBeds plugin, World world, Consumer<Throwable> finish) {
         try {
             var checks = new RespawnSessionChecks(probe, plugin, world);
+            checks.prepareOrdinaryBed();
             var steps = new ArrayDeque<>(List.of(
                     new Step(2L, checks::openFirstManagePage),
                     new Step(17L, checks::clickNextManagePage),
@@ -250,7 +262,48 @@ final class RespawnSessionChecks {
             steps.add(new Step(4L, checks::startForDisable));
             steps.add(new Step(4L, checks::disableWithMenusOpen));
             steps.add(new Step(10L, checks::verifyDisabled));
-            checks.runStep(steps, finish);
+            checks.runStep(steps, failure -> {
+                if (failure == null) {
+                    probe.getLogger().info("RESPAWN_SESSION_PROBE_PASSED");
+                }
+                finish.accept(failure);
+            });
+        } catch (Exception | AssertionError | LinkageError failure) {
+            finish.accept(failure);
+        }
+    }
+
+    static void runStrawBeds(JavaPlugin probe, RustBeds plugin, World world, Consumer<Throwable> finish) {
+        try {
+            var config = plugin.getConfig();
+            var prior = new HashMap<>(config.getValues(true));
+            var checks = new RespawnSessionChecks(probe, plugin, world);
+            checks.runStep(new ArrayDeque<>(List.of(
+                    new Step(6L, () -> checks.openStrawRespawnMenus(3, false, 760)),
+                    new Step(6L, () -> checks.selectStrawRespawnMenus(3)),
+                    new Step(6L, checks::verifyStrawArrivalsAndRetry),
+                    new Step(6L, checks::failStrawRespawn),
+                    new Step(6L, checks::verifyStrawFallbackAndRetry),
+                    new Step(6L, checks::openStaleStrawChoices),
+                    new Step(6L, checks::chooseLastStrawUse),
+                    new Step(6L, checks::verifyLastSeparateRespawn),
+                    new Step(26L, checks::verifyStaleStrawChoicesAndStartTimeout),
+                    new Step(6L, checks::verifyStrawPrimaryTimeout),
+                    new Step(6L, () -> checks.openStrawRespawnMenus(1, true, 764)),
+                    new Step(6L, checks::openJointBedrockDetails),
+                    new Step(6L, checks::chooseLastJointUse),
+                    new Step(6L, checks::verifyLastStrawUse),
+                    new Step(6L, () -> checks.openStrawRespawnMenus(-1, false, 762)),
+                    new Step(6L, () -> checks.selectStrawRespawnMenus(-1)),
+                    new Step(6L, checks::verifyUnlimitedStrawArrivals),
+                    new Step(6L, checks::verifyUnlimitedStrawCooldown))), failure -> {
+                        prior.forEach((path, value) -> {
+                            if (!(value instanceof org.bukkit.configuration.ConfigurationSection)) {
+                                config.set(path, value);
+                            }
+                        });
+                        finish.accept(failure);
+                    });
         } catch (Exception | AssertionError | LinkageError failure) {
             finish.accept(failure);
         }
@@ -562,7 +615,6 @@ final class RespawnSessionChecks {
         try {
             Step step = steps.pollFirst();
             if (step == null) {
-                probe.getLogger().info("RESPAWN_SESSION_PROBE_PASSED");
                 finish.accept(null);
                 return;
             }
@@ -1375,6 +1427,192 @@ final class RespawnSessionChecks {
         return (SimpleForm) forms.currentForm(snapshotViewer.id);
     }
 
+    private void openStrawRespawnMenus(int respawnUses, boolean joint, int x) throws Exception {
+        plugin.getConfig().set("straw-beds.enabled", true);
+        plugin.getConfig().set("straw-beds.max-beds", 1);
+        plugin.getConfig().set("straw-beds.usage-mode", joint ? "joint" : "separate");
+        plugin.getConfig().set("straw-beds.joint-use-limit", respawnUses);
+        plugin.getConfig().set("straw-beds.sleep-use-limit", -1);
+        plugin.getConfig().set("straw-beds.respawn-use-limit", respawnUses);
+        plugin.getConfig().set("straw-beds.bed-cooldown", 33);
+        plugin.getConfig().set("teleport-provider", "vanilla");
+        plugin.getConfig().set("respawn-menu-open-delay-ticks", 0L);
+        plugin.getConfig().set("respawn-menu-timeout-seconds", 10L);
+        plugin.getConfig().set("spawn-on-sky", true);
+        plugin.getPlayerBedStore().applyStrawBedMode(plugin.getConfig());
+        plugin.getStrawBeds().reloadCleanup();
+        strawMenuMat = RegistrationQuotaProbe.placeBed(world, x, Material.STRAW_BED);
+        world.getBlockAt(x - 1, 99, 0).setType(Material.STONE, false);
+        world.getBlockAt(x, 99, 0).setType(Material.STONE, false);
+        world.getBlockAt(x + 1, 99, 0).setType(Material.STONE, false);
+        world.addPluginChunkTicket(x >> 4, 0, probe);
+        world.addPluginChunkTicket(x >> 4, -1, probe);
+        strawDestination = new Location(world, x + 1.5, 100, 0.5);
+        strawJava = new TestPlayer(false);
+        strawBedrock = new TestPlayer(true);
+        strawRetry = new TestPlayer(false);
+        for (TestPlayer client : List.of(strawJava, strawBedrock, strawRetry)) {
+            client.location = strawDestination.clone();
+            me.happy.rustbeds.utils.PlayerUtils.registerRespawnPoint(client.player, strawMenuMat,
+                    BedData.RespawnPointType.STRAW_BED);
+            if (client == strawJava) {
+                strawMenuId = BedsUtils.getRespawnPointUuid(strawMenuMat);
+                require(strawMenuId != null, "registered a native Straw Bed for the menus");
+                plugin.getConfig().set("exclusive-bed", false);
+            }
+            client.respawn(true);
+        }
+    }
+
+    private void selectStrawRespawnMenus(int respawnUses) throws Exception {
+        ItemStack item = strawJava.view.getTopInventory().getItem(0);
+        require(item != null && item.getType() == Material.STRAW_BED
+                        && item.getItemMeta().lore().stream().map(PlainTextComponentSerializer.plainText()::serialize)
+                        .anyMatch(line -> line.contains("Sleep uses: Unlimited")),
+                "Java displays a Straw Bed choice and its remaining-use details");
+        SimpleForm form = (SimpleForm) forms.currentForm(strawBedrock.id);
+        int button = -1;
+        for (int i = 0; i < form.buttons().size(); i++) {
+            if (form.buttons().get(i).text().contains("Straw Bed")) {
+                button = i;
+                break;
+            }
+        }
+        require(button >= 0 && plugin.getPlayerBedStore().readStrawBedUses(strawMenuId).respawn() == respawnUses,
+                "Bedrock displays a Straw Bed choice and rendering spends nothing");
+        click(strawJava.view, 0);
+        forms.respond(strawBedrock.id, form, Integer.toString(button));
+    }
+
+    private void verifyStrawArrivalsAndRetry() throws Exception {
+        require(strawJava.location.equals(strawDestination) && strawBedrock.location.equals(strawDestination)
+                        && !strawJava.hasPendingSpawn() && !strawBedrock.hasPendingSpawn(),
+                "Java and Bedrock choices reached the safe Straw Bed destination");
+        require(plugin.getPlayerBedStore().readStrawBedUses(strawMenuId).respawn() == 1
+                        && plugin.getPlayerBedStore().readOwnedPoint(strawJava.id, strawMenuId).getBedCooldown()
+                        > System.currentTimeMillis() + 29000,
+                "two confirmed arrivals spend two uses and start the separately configured cooldown");
+        strawJava.respawn(false);
+    }
+
+    private void failStrawRespawn() throws Exception {
+        require(strawJava.location.equals(defaultSpawn) && plugin.getPlayerBedStore().readStrawBedUses(strawMenuId).respawn() == 1,
+                "the Straw Bed cooldown sends the player to fallback without using the mat");
+        strawRetry.failNextTeleport = true;
+        click(strawRetry.view, 0);
+    }
+
+    private void verifyStrawFallbackAndRetry() throws Exception {
+        require(strawRetry.location.equals(defaultSpawn)
+                        && plugin.getPlayerBedStore().readStrawBedUses(strawMenuId).respawn() == 1
+                        && plugin.getPlayerBedStore().readOwnedPoint(strawRetry.id, strawMenuId).getBedCooldown() == 0L,
+                "a failed Straw Bed teleport falls back with its use and cooldown intact");
+        strawRetry.respawn(true);
+    }
+
+    private void openStaleStrawChoices() {
+        staleStrawJava = new TestPlayer(false);
+        staleStrawBedrock = new TestPlayer(true);
+        for (TestPlayer client : List.of(staleStrawJava, staleStrawBedrock)) {
+            client.location = strawDestination.clone();
+            me.happy.rustbeds.utils.PlayerUtils.registerRespawnPoint(client.player, strawMenuMat,
+                    BedData.RespawnPointType.STRAW_BED);
+            client.respawn(true);
+        }
+    }
+
+    private void chooseLastStrawUse() {
+        click(strawRetry.view, 0);
+    }
+
+    private void verifyLastSeparateRespawn() throws Exception {
+        require(strawRetry.location.equals(strawDestination) && !strawRetry.hasPendingSpawn()
+                        && strawMenuMat.getType() == Material.STRAW_BED
+                        && plugin.getPlayerBedStore().readStrawBedUses(strawMenuId).respawn() == 0,
+                "the last Separate respawn arrived safely and preserved the mat with unlimited sleep");
+        require(staleStrawJava.view.getTopInventory().getItem(0).getType() == Material.STRAW_BED,
+                "Java still shows the pre-exhaustion choice");
+        var form = (SimpleForm) forms.currentForm(staleStrawBedrock.id);
+        click(staleStrawJava.view, 0);
+        forms.respond(staleStrawBedrock.id, form, Integer.toString(strawButton(form, "Straw Bed")));
+    }
+
+    private void verifyStaleStrawChoicesAndStartTimeout() throws Exception {
+        var store = plugin.getPlayerBedStore();
+        require(!strawDestination.equals(staleStrawJava.location) && !strawDestination.equals(staleStrawBedrock.location)
+                        && store.readOwnedPoint(staleStrawJava.id, strawMenuId).getBedCooldown() == 0
+                        && store.readOwnedPoint(staleStrawBedrock.id, strawMenuId).getBedCooldown() == 0,
+                "stale Java and Bedrock choices were refused without starting cooldown");
+        Block otherBed = RegistrationQuotaProbe.placeBed(world, 752);
+        world.getBlockAt(753, 99, 0).setType(Material.STONE, false);
+        staleStrawJava.location = new Location(world, 753.5, 100, 0.5);
+        me.happy.rustbeds.utils.PlayerUtils.registerRespawnPoint(staleStrawJava.player, otherBed,
+                BedData.RespawnPointType.BED);
+        require(store.setPrimaryPoint(staleStrawJava.id, strawMenuId), "saved the exhausted mat as the primary fixture");
+        plugin.getConfig().set("respawn-menu-timeout-seconds", 1L);
+        staleStrawJava.respawn(true);
+    }
+
+    private void verifyStrawPrimaryTimeout() throws Exception {
+        var store = plugin.getPlayerBedStore();
+        require(defaultSpawn.equals(staleStrawJava.location) && !staleStrawJava.hasPendingSpawn()
+                        && strawMenuId.equals(store.readPrimaryPointId(staleStrawJava.id))
+                        && store.readStrawBedUses(strawMenuId).respawn() == 0,
+                "timeout rejected the exhausted saved primary and fell back with its registration intact");
+    }
+
+    private void openJointBedrockDetails() throws Exception {
+        var item = strawRetry.view.getTopInventory().getItem(0);
+        var lore = item.getItemMeta().lore().stream().map(PlainTextComponentSerializer.plainText()::serialize).toList();
+        require(lore.stream().anyMatch(line -> line.equals("Shared uses: 1"))
+                        && lore.stream().noneMatch(line -> line.contains("Sleep uses:") || line.contains("Respawn uses:")),
+                "Java shows a single Joint balance");
+        var form = (SimpleForm) forms.currentForm(strawBedrock.id);
+        forms.respond(strawBedrock.id, form, Integer.toString(strawButton(form, "Respawn point details")));
+    }
+
+    private void chooseLastJointUse() {
+        var details = (SimpleForm) forms.currentForm(strawBedrock.id);
+        require(details != null && details.content().contains("Shared uses: 1") && !details.content().contains("Sleep uses:")
+                        && !details.content().contains("Respawn uses:"),
+                "Bedrock's read-only details show the same single Joint balance");
+        click(strawRetry.view, 0);
+    }
+
+    private static int strawButton(SimpleForm form, String label) {
+        for (int index = 0; index < form.buttons().size(); index++) {
+            if (ChatColor.stripColor(form.buttons().get(index).text()).contains(label)) {
+                return index;
+            }
+        }
+        throw new AssertionError("Missing Bedrock choice " + label);
+    }
+
+    private void verifyLastStrawUse() throws Exception {
+        require(strawRetry.location.equals(strawDestination) && !strawRetry.hasPendingSpawn(),
+                "the final Joint respawn arrived at " + strawDestination + " (actual " + strawRetry.location + ")");
+        require(strawMenuMat.getType().isAir() && strawMenuMat.getRelative(BlockFace.WEST).getType().isAir()
+                        && plugin.getPlayerBedStore().readOwnedPoint(strawJava.id, strawMenuId) == null,
+                "the final Joint arrival removed both halves and ownership");
+    }
+
+    private void verifyUnlimitedStrawArrivals() throws Exception {
+        require(strawJava.location.equals(strawDestination) && strawBedrock.location.equals(strawDestination)
+                        && plugin.getPlayerBedStore().readStrawBedUses(strawMenuId).respawn() == -1,
+                "two confirmed respawns leave the unlimited Straw Bed intact");
+        strawJava.respawn(false);
+    }
+
+    private void verifyUnlimitedStrawCooldown() throws Exception {
+        require(strawJava.location.equals(defaultSpawn) && strawMenuMat.getType() == Material.STRAW_BED
+                        && plugin.getPlayerBedStore().readStrawBedUses(strawMenuId).respawn() == -1,
+                "unlimited wear still respects cooldown and fallback");
+        strawRetry.quit();
+        world.removePluginChunkTicket(760 >> 4, 0, probe);
+        world.removePluginChunkTicket(760 >> 4, -1, probe);
+        probe.getLogger().info("STRAW_BED_MENU_PROBE_PASSED");
+    }
+
     private ButtonComponent snapshotButton(String name) {
         var form = snapshotForm();
         return form.buttons().stream()
@@ -1594,6 +1832,7 @@ final class RespawnSessionChecks {
         private int teleports;
         private int asyncTeleports;
         private boolean delayAsyncTeleport;
+        private boolean failNextTeleport;
         private CompletableFuture<Boolean> asyncTeleport;
         private Location asyncDestination;
         private PotionEffectType blockedEffectRemoval;
@@ -1722,6 +1961,10 @@ final class RespawnSessionChecks {
                         case "closeInventory" -> { close(InventoryCloseEvent.Reason.PLUGIN); yield null; }
                         case "teleport" -> {
                             teleports++;
+                            if (failNextTeleport) {
+                                failNextTeleport = false;
+                                yield false;
+                            }
                             location = ((Location) args[0]).clone();
                             yield true;
                         }

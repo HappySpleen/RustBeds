@@ -3,7 +3,11 @@ param(
     [Parameter(Mandatory)]
     [string]$PaperJar,
     [string]$MultiverseJar,
+    [string]$SleepSyncJar,
+    [string]$SleepSyncConfig,
+    [string]$ProbeConfig,
     [switch]$AcceptEula,
+    [switch]$StrawBedsOnly,
     [string]$RustBedsJar,
     [string]$WorkRoot = [IO.Path]::GetTempPath(),
     [ValidateRange(1, 2147483647)]
@@ -77,6 +81,7 @@ if (!$RustBedsJar) {
 $plugin = Get-JarFile $RustBedsJar 'RustBeds'
 $paper = Get-JarFile $PaperJar 'Paper'
 $multiverse = if ($MultiverseJar) { Get-JarFile $MultiverseJar 'Multiverse-Core' }
+$sleepSync = if ($SleepSyncJar) { Get-JarFile $SleepSyncJar 'SleepSync' }
 
 $testClasses = Join-Path $target 'test-classes'
 if (!(Test-Path -LiteralPath (Join-Path $testClasses 'me/happy/rustbeds/RegistrationQuotaProbe.class') -PathType Leaf)) {
@@ -113,6 +118,14 @@ Copy-Item -LiteralPath $paper.FullName -Destination (Join-Path $run 'paper.jar')
 if ($multiverse) {
     Copy-Item -LiteralPath $multiverse.FullName -Destination (Join-Path $plugins 'Multiverse-Core.jar')
 }
+if ($sleepSync) {
+    Copy-Item -LiteralPath $sleepSync.FullName -Destination (Join-Path $plugins 'SleepSync.jar')
+    if ($SleepSyncConfig) {
+        $sleepSyncData = Join-Path $plugins 'SleepSync'
+        New-Item -ItemType Directory -Path $sleepSyncData | Out-Null
+        Copy-Item -LiteralPath $SleepSyncConfig -Destination (Join-Path $sleepSyncData 'config.yml')
+    }
+}
 foreach ($directory in @('cache', 'libraries', 'versions')) {
     $cached = Join-Path $paper.DirectoryName $directory
     if (Test-Path -LiteralPath $cached -PathType Container) {
@@ -126,7 +139,7 @@ version: 1
 main: me.happy.rustbeds.RegistrationQuotaProbe
 api-version: '26.3'
 depend: [RustBeds, floodgate]
-softdepend: [Multiverse-Core]
+softdepend: [Multiverse-Core, SleepSync]
 commands:
   rustbeds-probe-spawn:
     description: Records a confirmed default respawn during the probe
@@ -167,6 +180,16 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not package the probe form provider.' }
 update-checker:
   enabled: false
 '@ | Set-Content -LiteralPath (Join-Path $rustBedsData 'config.yml')
+if ($ProbeConfig) {
+    Copy-Item -LiteralPath $ProbeConfig -Destination (Join-Path $rustBedsData 'config.yml') -Force
+} elseif ($sleepSync) {
+    @'
+straw-beds:
+  enabled: true
+  sleep-use-limit: 1
+  respawn-use-limit: 1
+'@ | Add-Content -LiteralPath (Join-Path $rustBedsData 'config.yml')
+}
 @'
 server-ip=127.0.0.1
 server-port=0
@@ -205,9 +228,19 @@ $required = @(
     'WORLD_POLICY_RESPAWN_PROBE_PASSED'
     'BEDROCK_MANAGE_DEATH_DELIVERY_PROBE_PASSED'
     'RESPAWN_SESSION_PROBE_PASSED'
+    'STRAW_BED_PROBE_PASSED'
+    'STRAW_BED_MENU_PROBE_PASSED'
     'RUSTBEDS_PREFLIGHT_PASSED'
 )
 $serverArguments = @('-Xms512M', '-Xmx1G', '-Dcom.mojang.eula.agree=true', '-jar', 'paper.jar', 'nogui')
+if ($StrawBedsOnly) {
+    $serverArguments = @('-Drustbeds.probe.straw-beds-only=true') + $serverArguments
+    $required = @('STRAW_BED_PROBE_PASSED', 'STRAW_BED_MENU_PROBE_PASSED', 'RUSTBEDS_PREFLIGHT_PASSED')
+}
+if ($sleepSync) {
+    $serverArguments = @('-Drustbeds.probe.sleepsync=true') + $serverArguments
+    $required = @('SLEEPSYNC_STRAW_BED_PROBE_PASSED', 'RUSTBEDS_PREFLIGHT_PASSED')
+}
 $processOptions = @{
     FilePath = 'java'
     ArgumentList = $serverArguments

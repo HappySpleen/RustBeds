@@ -60,6 +60,9 @@ public record BedMenuEntry(String uuid, BedData bedData, String displayName, Bed
         if (bedData.hasCustomName()) {
             return bedData.getBedName();
         }
+        if (bedData.isStrawBed()) {
+            return plugin.message("default-straw-bed-name", "Straw Bed {1}").replace("{1}", Integer.toString(index));
+        }
 
         return plugin.message(bedData.isRespawnAnchor() ? "default-anchor-name" : "default-bed-name",
                         bedData.isRespawnAnchor() ? "Respawn Anchor {1}" : "Bed {1}")

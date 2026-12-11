@@ -11,6 +11,7 @@ import me.happy.rustbeds.utils.AtomicFileWrite;
 import me.happy.rustbeds.utils.AuditLog;
 import me.happy.rustbeds.utils.BackupManager;
 import me.happy.rustbeds.utils.BedBlockStore;
+import me.happy.rustbeds.utils.StrawBeds;
 import me.happy.rustbeds.utils.PlayerBedStore;
 import me.happy.rustbeds.utils.RespawnAnchorStore;
 import me.happy.rustbeds.utils.RespawnSafetyUtils;
@@ -45,7 +46,7 @@ import java.util.logging.Level;
 import java.util.stream.Stream;
 
 public final class RustBeds extends JavaPlugin {
-    private static final int CURRENT_CONFIG_VERSION = 11;
+    private static final int CURRENT_CONFIG_VERSION = 12;
     private static final String CONFIG_FILE_NAME = "config.yml";
     private static final String DEFAULT_LANGUAGE = "enUS";
     private static final String LEGACY_PLUGIN_FOLDER_NAME = "MultipleBedSpawn";
@@ -86,6 +87,7 @@ public final class RustBeds extends JavaPlugin {
     private RespawnAnchorStore respawnAnchorStore;
     private UpdateChecker updateChecker;
     private BedrockMenus bedrockMenus;
+    private StrawBeds strawBeds;
 
     private static RustBeds instance;
 
@@ -113,6 +115,11 @@ public final class RustBeds extends JavaPlugin {
         }
         getServer().getPluginManager().registerEvents(new LegacyBedMigrationListener(bedBlockStore), this);
         playerBedStore = new PlayerBedStore(this);
+        try {
+            playerBedStore.applyStrawBedMode(getConfig());
+        } catch (SQLException exception) {
+            throw new IllegalStateException("Could not load Straw Bed usage", exception);
+        }
         respawnAnchorStore = new RespawnAnchorStore(this);
         backupManager.recordDatabaseVersion();
         backupManager.configureScheduledDatabaseBackups();
@@ -128,7 +135,9 @@ public final class RustBeds extends JavaPlugin {
         var destructionListener = new BedDestroyedListener(this);
         getServer().getPluginManager().registerEvents(destructionListener, this);
         getServer().getScheduler().runTaskTimer(this, destructionListener::retryDestroyedPoints, 1L, 20L);
+        strawBeds = new StrawBeds(this, destructionListener);
         getServer().getPluginManager().registerEvents(new PlayerGetsOnBedListener(this), this);
+        getServer().getPluginManager().registerEvents(strawBeds, this);
         getServer().getPluginManager().registerEvents(new RespawnAnchorListener(this), this);
         getServer().getPluginManager().registerEvents(new PlayerSetSpawnListener(this), this);
         getServer().getPluginManager().registerEvents(new PlayerJoinListener(this), this);
@@ -150,6 +159,10 @@ public final class RustBeds extends JavaPlugin {
 
     public BedrockMenus getBedrockMenus() {
         return bedrockMenus;
+    }
+
+    public StrawBeds getStrawBeds() {
+        return strawBeds;
     }
 
     public PlayerBedStore getPlayerBedStore() {
@@ -193,6 +206,9 @@ public final class RustBeds extends JavaPlugin {
     public String registrationSuccessMessage(BedData.RespawnPointType respawnPointType) {
         if (respawnPointType == BedData.RespawnPointType.ANCHOR) {
             return message("anchor-registered-successfully-message", "Respawn Anchor Registered Successfully");
+        }
+        if (respawnPointType == BedData.RespawnPointType.STRAW_BED) {
+            return message("straw-bed-registered-successfully-message", "Straw Bed registered successfully.");
         }
 
         return message("bed-registered-successfully-message", "Bed Registered Successfully");
@@ -294,7 +310,8 @@ public final class RustBeds extends JavaPlugin {
         settings = candidate;
         try {
             refreshSettingsServices();
-        } catch (RuntimeException exception) {
+            playerBedStore.applyStrawBedMode(candidate.config());
+        } catch (SQLException | RuntimeException exception) {
             settings = previous;
             try {
                 refreshSettingsServices();
@@ -303,9 +320,12 @@ public final class RustBeds extends JavaPlugin {
             }
             throw new IOException("Could not apply the settings to RustBeds services. See the server log", exception);
         }
+        strawBeds.reloadCleanup();
         if (!previous.config().getStringList("allowlist").equals(candidate.config().getStringList("allowlist"))
                 || !previous.config().getStringList("denylist").equals(candidate.config().getStringList("denylist"))
-                || previous.config().getBoolean("link-worlds") != candidate.config().getBoolean("link-worlds")) {
+                || previous.config().getBoolean("link-worlds") != candidate.config().getBoolean("link-worlds")
+                || !previous.config().getString("straw-beds.usage-mode")
+                        .equalsIgnoreCase(candidate.config().getString("straw-beds.usage-mode"))) {
             RespawnMenuHandler.refreshWorldPolicyViews();
         }
     }
@@ -314,6 +334,9 @@ public final class RustBeds extends JavaPlugin {
         backupManager.configureScheduledDatabaseBackups();
         if (updateChecker != null) {
             updateChecker.reload();
+        }
+        if (strawBeds != null) {
+            strawBeds.refreshProtection();
         }
         AuditLog.initialize(this);
     }
@@ -327,6 +350,9 @@ public final class RustBeds extends JavaPlugin {
         AuditLog.shutdown();
         if (updateChecker != null) {
             updateChecker.shutdown();
+        }
+        if (strawBeds != null) {
+            strawBeds.close();
         }
         if (playerBedStore != null) {
             playerBedStore.close();

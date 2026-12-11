@@ -1,6 +1,6 @@
 # Version marker for the shipped config layout.
 # The plugin updates this when new config defaults or migrations are introduced.
-config-version: 11
+config-version: 12
 
 # Bundled language code. Defaults to enUS when omitted.
 # Options: enUS, deDE, esES, frFR, ptBR, ruRU, svSE, zhCH.
@@ -30,6 +30,22 @@ max-beds: 15
 # Ignored for players with rustbeds.skipcooldown.
 # Legacy multiplebedspawn.skipcooldown still works for upgrades.
 bed-cooldown: 120
+
+straw-beds:
+  # Allow players to register native Straw Beds by placing or using them, and respawn there.
+  # Turning this off preserves saved mats and their sleeping behavior.
+  enabled: false
+  # Separate registration quota per player, from 0 to 53. Authorized admin grants bypass it.
+  max-beds: 15
+  # Respawn cooldown in seconds. 0 disables it. The existing skipcooldown permissions apply.
+  bed-cooldown: 120
+  # Applies to every registered mat. Separate has one pool per action, joint shares one pool.
+  usage-mode: separate
+  # Per-mat uses. -1 is unlimited. Positive whole numbers (up to 2147483647) set finite limits.
+  # Each mode captures its limits when first applied to a mat. Uses are shared by all owners.
+  sleep-use-limit: -1
+  respawn-use-limit: -1
+  joint-use-limit: -1
 
 # World filters for where the plugin is active.
 # Leave both empty to allow the plugin in every world it supports.

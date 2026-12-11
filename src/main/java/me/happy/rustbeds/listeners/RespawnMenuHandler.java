@@ -12,6 +12,7 @@ import me.happy.rustbeds.listeners.JavaMenuClicks.Selection;
 import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.PlayerBedsData;
 import me.happy.rustbeds.models.ShareInvite;
+import me.happy.rustbeds.utils.BedBlockStore.StrawBedMode;
 import me.happy.rustbeds.utils.AuditLog;
 import me.happy.rustbeds.utils.BedsUtils.Presence;
 import me.happy.rustbeds.utils.PendingSpawn;
@@ -73,7 +74,7 @@ import static me.happy.rustbeds.gui.MenuItems.createControlItem;
 import static me.happy.rustbeds.gui.MenuItems.fillBottomRow;
 import static me.happy.rustbeds.gui.MenuItems.fillInventory;
 import static me.happy.rustbeds.utils.BedsUtils.consumeRespawnAnchorCharge;
-import static me.happy.rustbeds.utils.BedsUtils.getMaxNumberOfBeds;
+import static me.happy.rustbeds.utils.BedsUtils.getRegistrationLimit;
 import static me.happy.rustbeds.utils.BedsUtils.inspectLoadedRespawnPoint;
 import static me.happy.rustbeds.utils.BedsUtils.releasePointChunkHolds;
 import static me.happy.rustbeds.utils.BedsUtils.removePlayerBed;
@@ -1171,10 +1172,8 @@ public class RespawnMenuHandler implements Listener {
             case AVAILABLE -> lore.add(ChatColor.GREEN + plugin.message("bed-action-ready", "Ready to manage."));
             case COOLDOWN -> lore.add(ChatColor.GOLD + plugin.message("respawn-menu-bed-cooldown", "Available in {1}s.")
                     .replace("{1}", Long.toString(entry.remainingCooldownSeconds())));
-            case DEPLETED -> lore.add(ChatColor.RED + plugin.message("respawn-anchor-depleted",
-                    "This respawn anchor has no charges."));
-            case DISABLED -> lore.add(ChatColor.RED + plugin.message("respawn-anchor-disabled",
-                    "Respawn anchors are disabled in config."));
+            case DEPLETED -> lore.add(ChatColor.RED + depletedPointMessage(entry.bedData()));
+            case DISABLED -> lore.add(ChatColor.RED + disabledPointMessage(entry.bedData()));
             case UNLOADED -> lore.add(unloadedPointLore());
             case MISSING, UNVERIFIABLE -> lore.add(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
             case OBSTRUCTED -> lore.add(ChatColor.RED + plugin.message("respawn-menu-bed-obstructed",
@@ -1186,7 +1185,8 @@ public class RespawnMenuHandler implements Listener {
     }
 
     private static ItemStack createPrimaryActionItem(BedMenuEntry entry) {
-        if (!entry.canVerifyPoint() || isAnchorDisabled(entry.bedData())) {
+        if (!entry.canVerifyPoint() || isPointDisabled(entry.bedData())
+                || (entry.bedData().isStrawBed() && entry.status() == BedStatus.DEPLETED)) {
             return createActionItem(Material.GRAY_DYE, false,
                     plugin.message("bed-action-primary", "Set primary"),
                     plugin.message("bed-action-unavailable-lore", "This action is unavailable for this respawn point."));
@@ -1202,8 +1202,15 @@ public class RespawnMenuHandler implements Listener {
                 plugin.message("bed-action-primary-lore", "Make this your primary bed."));
     }
 
-    private static boolean isAnchorDisabled(BedData point) {
-        return point.isRespawnAnchor() && !plugin.getConfig().getBoolean("respawn-anchors-enabled");
+    private static boolean isPointDisabled(BedData point) {
+        return (point.isRespawnAnchor() && !plugin.getConfig().getBoolean("respawn-anchors-enabled"))
+                || (point.isStrawBed() && !plugin.getConfig().getBoolean("straw-beds.enabled"));
+    }
+
+    private static String disabledPointMessage(BedData point) {
+        return point.isStrawBed()
+                ? plugin.message("straw-bed-disabled", "Straw Bed respawns are disabled in config.")
+                : plugin.message("respawn-anchor-disabled", "Respawn anchors are disabled in config.");
     }
 
     private static ItemStack createShareActionItem(BedMenuEntry entry) {
@@ -1300,8 +1307,14 @@ public class RespawnMenuHandler implements Listener {
     private static void setPrimaryFromMenu(Player player, String uuid, int page) {
         try {
             BedData point = readSelectedPoint(player, uuid, false);
-            if (point == null || point.isPrimary() || isAnchorDisabled(point)) {
+            if (point == null || point.isPrimary() || isPointDisabled(point)) {
                 return;
+            }
+            if (point.isStrawBed()) {
+                var uses = plugin.getPlayerBedStore().readStrawBedUses(uuid);
+                if (uses == null || uses.respawn() == 0) {
+                    return;
+                }
             }
             BedStatus status = sourceStatus(inspectLoadedRespawnPoint(point, uuid).presence());
             if (!status.isPointVerified()) {
@@ -1420,6 +1433,9 @@ public class RespawnMenuHandler implements Listener {
                     if (live.status() == BedStatus.OBSTRUCTED) {
                         sendObstructedMessage(player);
                     }
+                    if (currentPoint.isStrawBed() && live.destination() != null && !reserveStrawBed(player, uuid)) {
+                        return null;
+                    }
                     return live.destination();
                 }
             } catch (SQLException exception) {
@@ -1432,7 +1448,9 @@ public class RespawnMenuHandler implements Listener {
                 return;
             }
 
-            if (bedData.usesCooldown() && !plugin.hasSkipCooldownPermission(player)) {
+            if (bedData.isStrawBed()) {
+                plugin.getStrawBeds().completeRespawn(player, bedData, uuid);
+            } else if (bedData.usesCooldown() && !plugin.hasSkipCooldownPermission(player)) {
                 long cooldownUntil = System.currentTimeMillis() + plugin.getConfig().getLong("bed-cooldown") * 1000L;
                 if (!plugin.getPlayerBedStore().updateRespawnCooldown(player.getUniqueId(), uuid, cooldownUntil)) {
                     sendStorageFailure(player);
@@ -1442,6 +1460,27 @@ public class RespawnMenuHandler implements Listener {
                 consumeRespawnAnchorCharge(bedData, uuid);
             }
         });
+    }
+
+    private static boolean reserveStrawBed(Player player, String uuid) throws SQLException {
+        var uses = plugin.getPlayerBedStore().readStrawBedUses(uuid);
+        if (uses == null || uses.respawn() == 0) {
+            return false;
+        }
+        BedMenuSession session = ACTIVE_SESSIONS.get(player.getUniqueId());
+        long reserved = countStrawBedReservations(uuid) - (uuid.equals(session.reservedStrawBed) ? 1 : 0);
+        if (uses.mode() == StrawBedMode.JOINT) {
+            reserved += plugin.getStrawBeds().countCompletedSleeps(uuid);
+        }
+        if (uses.respawn() != -1 && reserved >= uses.respawn()) {
+            return false;
+        }
+        session.reservedStrawBed = uuid;
+        return true;
+    }
+
+    public static long countStrawBedReservations(String uuid) {
+        return ACTIVE_SESSIONS.values().stream().filter(session -> uuid.equals(session.reservedStrawBed)).count();
     }
 
     private static void sendPlayerToDefaultRespawn(Player player, boolean timedOut) {
@@ -1574,6 +1613,9 @@ public class RespawnMenuHandler implements Listener {
             Consumer<Boolean> onCompletion) {
         if (!session.isCurrent()) {
             return;
+        }
+        if (outcome != Outcome.NO_RESPONSE) {
+            session.reservedStrawBed = null;
         }
         Player player = session.player;
         if (!Objects.equals(pendingDestination, readPendingSpawn(player))) {
@@ -1780,7 +1822,8 @@ public class RespawnMenuHandler implements Listener {
                 receiver.sendMessage(ChatColor.RED + status.pointUnavailableMessage(plugin));
                 return false;
             }
-            change = store.acceptShareInvite(invite, receiver.getUniqueId(), ownerName, getMaxNumberOfBeds(receiver));
+            change = store.acceptShareInvite(invite, receiver.getUniqueId(), ownerName,
+                    getRegistrationLimit(receiver, point.getRespawnPointType()));
         } catch (SQLException exception) {
             sendStorageFailure(receiver, exception);
             return false;
@@ -1991,18 +2034,32 @@ public class RespawnMenuHandler implements Listener {
 
     private static LivePoint resolvePoint(Player player, String uuid, BedData bedData) {
         var inspection = inspectLoadedRespawnPoint(bedData, uuid);
-        if (inspection.presence() == Presence.UNVERIFIABLE) {
-            return new LivePoint(inspection.chunkUnloaded() ? BedStatus.UNLOADED : BedStatus.UNVERIFIABLE,
-                    null, null);
-        }
         if (inspection.presence() == Presence.ABSENT) {
             return new LivePoint(BedStatus.MISSING, null, null);
         }
         BlockData observed = inspection.blockData();
-        if (observed instanceof RespawnAnchor anchor) {
-            if (!plugin.getConfig().getBoolean("respawn-anchors-enabled")) {
-                return new LivePoint(BedStatus.DISABLED, observed, null);
+        if (isPointDisabled(bedData) && (bedData.isStrawBed() || inspection.presence() == Presence.PRESENT)) {
+            return new LivePoint(BedStatus.DISABLED, observed, null);
+        }
+        if (bedData.isStrawBed()) {
+            try {
+                var uses = plugin.getPlayerBedStore().readStrawBedUses(uuid);
+                if (uses == null) {
+                    return new LivePoint(BedStatus.UNVERIFIABLE, observed, null);
+                }
+                if (uses.respawn() == 0) {
+                    return new LivePoint(BedStatus.DEPLETED, observed, null);
+                }
+            } catch (SQLException exception) {
+                plugin.getLogger().log(Level.FINE, "Could not read Straw Bed uses for " + uuid, exception);
+                return new LivePoint(BedStatus.UNVERIFIABLE, observed, null);
             }
+        }
+        if (inspection.presence() == Presence.UNVERIFIABLE) {
+            return new LivePoint(inspection.chunkUnloaded() ? BedStatus.UNLOADED : BedStatus.UNVERIFIABLE,
+                    null, null);
+        }
+        if (observed instanceof RespawnAnchor anchor) {
             if (anchor.getCharges() == 0) {
                 return new LivePoint(BedStatus.DEPLETED, observed, null);
             }
@@ -2071,9 +2128,8 @@ public class RespawnMenuHandler implements Listener {
                         + plugin.message("respawn-menu-bed-cooldown", "Available in {1}s.")
                                 .replace("{1}", Long.toString(entry.remainingCooldownSeconds())));
                 case DEPLETED -> lore.add(ChatColor.RED
-                        + plugin.message("respawn-anchor-depleted", "This respawn anchor has no charges."));
-                case DISABLED -> lore.add(ChatColor.RED
-                        + plugin.message("respawn-anchor-disabled", "Respawn anchors are disabled in config."));
+                        + depletedPointMessage(entry.bedData()));
+                case DISABLED -> lore.add(ChatColor.RED + disabledPointMessage(entry.bedData()));
                 case UNLOADED -> {
                     lore.add(unloadedPointLore());
                     lore.add(ChatColor.YELLOW + plugin.message("respawn-menu-click-respawn",
@@ -2094,13 +2150,11 @@ public class RespawnMenuHandler implements Listener {
                     lore.add(ChatColor.YELLOW + plugin.message("manage-menu-click-manage", "Click to manage this bed."));
                 }
                 case DEPLETED -> {
-                    lore.add(ChatColor.RED
-                            + plugin.message("respawn-anchor-depleted", "This respawn anchor has no charges."));
+                    lore.add(ChatColor.RED + depletedPointMessage(entry.bedData()));
                     lore.add(ChatColor.YELLOW + plugin.message("manage-menu-click-manage", "Click to manage this bed."));
                 }
                 case DISABLED -> {
-                    lore.add(ChatColor.RED
-                            + plugin.message("respawn-anchor-disabled", "Respawn anchors are disabled in config."));
+                    lore.add(ChatColor.RED + disabledPointMessage(entry.bedData()));
                     lore.add(ChatColor.YELLOW + plugin.message("manage-menu-click-manage", "Click to manage this bed."));
                 }
                 case MISSING, UNLOADED, UNVERIFIABLE -> {
@@ -2118,6 +2172,12 @@ public class RespawnMenuHandler implements Listener {
         }
 
         return lore;
+    }
+
+    private static String depletedPointMessage(BedData point) {
+        return point.isStrawBed()
+                ? plugin.message("straw-bed-respawn-exhausted", "This Straw Bed has no respawn uses left.")
+                : plugin.message("respawn-anchor-depleted", "This respawn anchor has no charges.");
     }
 
     private static String unloadedPointLore() {
@@ -2323,6 +2383,7 @@ public class RespawnMenuHandler implements Listener {
         private BukkitTask refreshTask;
         private RenderedListRow[] renderedRows;
         private CompletableFuture<Void> pointChunks;
+        private String reservedStrawBed;
         private int listPage = 0;
 
         private BedMenuSession(Player player, SessionMode mode, Location deathLocation) {

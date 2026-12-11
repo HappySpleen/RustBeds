@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-11
+
+Requires **Paper 26.3** and **Java 25 or newer**.
+
+### Added
+- Native Straw Beds register as sleeping bags when placed or used, with a separate quota and respawn cooldown plus optional sleep and respawn wear.
+- Completed Straw Bed sleep spends a use when daylight cycling is disabled and Paper wakes the sleepers.
+- Straw Beds support server-wide Separate and Joint usage modes. Separate keeps sleep and respawn usable independently and wears out only after both finite pools are empty. Joint spends both actions from one pool.
+- Each physical mat records successful sleeps and respawns across owners and restarts. A mode captures its budget on first activation for that mat. Switching modes counts prior actions toward the new mode and keeps inactive mats in place.
+- Older saves kept remaining balances without the original limits. Separate preserves those balances, and Joint caps its initial budget at the smaller known finite balance, including zero. Future use reduces these budgets without guessing past use.
+
+### Fixed
+- Deep sleep that ends at natural dawn spends one Straw Bed use. Final wear removes both halves without drops after wake or safe arrival and honors protection plugins that veto removal.
+- A rested Straw Bed sleeper uses one charge when the server advances to morning and wakes them in the same tick.
+- Straw Beds spend one sleep use when sleep plugins such as SleepSync advance an approved night skip to daylight before Paper's deep-sleep threshold.
+
 ## [1.11.4] - 2026-12-05
 
 Requires **Paper 26.3** and **Java 25 or newer**.

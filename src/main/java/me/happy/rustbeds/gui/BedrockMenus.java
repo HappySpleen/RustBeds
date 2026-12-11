@@ -92,6 +92,9 @@ public final class BedrockMenus {
     }
 
     private static String bedTexture(Material material) {
+        if (material == Material.STRAW_BED) {
+            return "textures/items/wheat";
+        }
         if (material == Material.LIGHT_GRAY_BED) {
             return "textures/items/bed_silver";
         }

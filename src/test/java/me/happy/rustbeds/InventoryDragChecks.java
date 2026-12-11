@@ -187,14 +187,14 @@ final class InventoryDragChecks implements Listener {
     }
 
     // The probe compiles against the Paper API; only this fixture uses the pinned test server's internals.
-    private static final class PaperMenu implements AutoCloseable {
+    static final class PaperMenu implements AutoCloseable {
         private final Object serverPlayer;
         private final Object channel;
         private final Class<?> inputType;
         private final Field activeMenu;
         private final Method click;
         private final Method dragMask;
-        private final Player player;
+        final Player player;
 
         PaperMenu(World world) throws Exception {
             Class<?> serverType = Class.forName("net.minecraft.server.MinecraftServer");

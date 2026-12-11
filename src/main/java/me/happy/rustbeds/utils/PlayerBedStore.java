@@ -9,6 +9,7 @@ import org.bukkit.ChatColor;
 import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.block.Block;
+import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Player;
 import org.bukkit.persistence.PersistentDataType;
 
@@ -414,17 +415,54 @@ public class PlayerBedStore implements AutoCloseable {
     }
 
     public synchronized boolean updateRespawnCooldown(UUID playerId, String pointUuid, long cooldownUntil) {
-        String sql = "UPDATE player_beds SET bed_cooldown = MAX(bed_cooldown, ?) WHERE player_uuid = ? AND bed_uuid = ?";
-        try (PreparedStatement statement = database().prepareStatement(sql)) {
-            statement.setLong(1, cooldownUntil);
-            statement.setString(2, playerId.toString());
-            statement.setString(3, pointUuid);
-            statement.executeUpdate();
+        try {
+            writeRespawnCooldown(database(), playerId, pointUuid, cooldownUntil);
             return true;
         } catch (SQLException | RuntimeException exception) {
             logSqlWarning("Could not save respawn cooldown for " + playerId + " at " + pointUuid, exception);
             return false;
         }
+    }
+
+    private static void writeRespawnCooldown(Connection db, UUID playerId, String pointUuid, long cooldownUntil)
+            throws SQLException {
+        try (PreparedStatement statement = db.prepareStatement(
+                "UPDATE player_beds SET bed_cooldown = MAX(bed_cooldown, ?) WHERE player_uuid = ? AND bed_uuid = ?")) {
+            statement.setLong(1, cooldownUntil);
+            statement.setString(2, playerId.toString());
+            statement.setString(3, pointUuid);
+            statement.executeUpdate();
+        }
+    }
+
+    public synchronized BedBlockStore.StrawBedUses readStrawBedUses(String uuid) throws SQLException {
+        return BedBlockStore.readStrawBedUses(database(), uuid, strawBedMode());
+    }
+
+    BedBlockStore.StrawBedMode strawBedMode() {
+        return BedBlockStore.StrawBedMode.from(plugin.getConfig());
+    }
+
+    public synchronized void applyStrawBedMode(ConfigurationSection config) throws SQLException {
+        transaction(() -> {
+            BedBlockStore.applyStrawBedMode(connection, config);
+            return null;
+        });
+    }
+
+    public synchronized BedBlockStore.StrawBedUses completeStrawBedSleep(String uuid, UUID playerId) throws SQLException {
+        return transaction(() -> BedBlockStore.spendStrawBedUse(connection, uuid, strawBedMode(), true, playerId));
+    }
+
+    public synchronized BedBlockStore.StrawBedUses completeStrawBedRespawn(String uuid, UUID playerId,
+            long cooldownUntil) throws SQLException {
+        return transaction(() -> {
+            var uses = BedBlockStore.spendStrawBedUse(connection, uuid, strawBedMode(), false, playerId);
+            if (uses != null && cooldownUntil > 0) {
+                writeRespawnCooldown(connection, playerId, uuid, cooldownUntil);
+            }
+            return uses;
+        });
     }
 
     enum RegistrationStatus {
@@ -439,11 +477,15 @@ public class PlayerBedStore implements AutoCloseable {
             throws SQLException {
         UUID playerId = player.getUniqueId();
         boolean anchor = type == BedData.RespawnPointType.ANCHOR;
+        boolean straw = type == BedData.RespawnPointType.STRAW_BED;
         return transaction(() -> {
             PointRows current = readPointRows(playerId, null);
             PlayerBedsData savedPoints = current.valid();
             String existingId = BedsUtils.readRespawnPointUuid(connection, point, anchor);
             checkRespawnPointBinding(point, anchor, existingId);
+            if (straw && existingId != null && BedBlockStore.readStrawBedUses(connection, existingId, strawBedMode()) == null) {
+                throw new SQLException("Straw Bed registry requires reconciliation at " + point.getLocation());
+            }
             if (existingId != null && current.owns(existingId)) {
                 return RegistrationStatus.ALREADY_OWNED;
             }
@@ -453,7 +495,7 @@ public class PlayerBedStore implements AutoCloseable {
             if (savedPoints.getPlayerBedData().isEmpty() && hasPendingLegacyBeds(player)) {
                 return RegistrationStatus.LEGACY_PENDING;
             }
-            if (PlayerUtils.getPlayerBedsCount(player, savedPoints) >= BedsUtils.getMaxNumberOfBeds(player)) {
+            if (PlayerUtils.getPlayerBedsCount(player, savedPoints, straw) >= BedsUtils.getRegistrationLimit(player, type)) {
                 return RegistrationStatus.AT_LIMIT;
             }
             if (existingId != null && plugin.getConfig().getBoolean("exclusive-bed")
@@ -466,6 +508,9 @@ public class PlayerBedStore implements AutoCloseable {
             savedPoints.validateForStorage();
             if (existingId == null) {
                 BedsUtils.bindRespawnPointUuid(connection, point, anchor, uuid);
+                if (straw) {
+                    BedBlockStore.initializeStrawBed(connection, uuid, plugin.getConfig());
+                }
             }
             try (PreparedStatement statement = connection.prepareStatement(INSERT_POINT)) {
                 insertPoint(statement, playerId, uuid, savedPoints.getPlayerBedData().get(uuid));
@@ -635,7 +680,9 @@ public class PlayerBedStore implements AutoCloseable {
                 deleteInvites("bed_uuid = ? AND sender_uuid = ?", uuid, playerId.toString());
             } else {
                 deleteInvites("bed_uuid = ?", uuid);
-                clearRegistryUuid(uuid, removed.isRespawnAnchor());
+                if (!removed.isStrawBed()) {
+                    clearRegistryUuid(uuid, removed.isRespawnAnchor());
+                }
             }
             return removed;
         });
@@ -650,6 +697,9 @@ public class PlayerBedStore implements AutoCloseable {
     }
 
     public record DestroyedPoint(RespawnPointPosition position, String uuid) {
+        public static DestroyedPoint at(Block block, boolean anchor, String uuid) {
+            return new DestroyedPoint(RespawnPointPosition.of(block, anchor), uuid);
+        }
     }
 
     public synchronized DestroyedPoint captureDestroyedPoint(Block block, boolean anchor) {
@@ -905,7 +955,7 @@ public class PlayerBedStore implements AutoCloseable {
         }
         if (fromInvite) {
             String quotaWorld = plugin.getConfig().getBoolean("link-worlds") ? null : sourcePoint.getBedWorld();
-            if (PlayerUtils.countSavedPoints(target, quotaWorld) >= recipientLimit) {
+            if (PlayerUtils.countSavedPoints(target, quotaWorld, sourcePoint.isStrawBed()) >= recipientLimit) {
                 return new OwnershipChange(OwnershipStatus.RECIPIENT_FULL, null);
             }
         }

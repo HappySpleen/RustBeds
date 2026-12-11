@@ -28,9 +28,7 @@ public class PlayerBedsData implements Serializable {
     }
 
     public void setNewRespawnPoint(Player p, Block block, String uuid) {
-        setNewRespawnPoint(p, block, uuid, block.getType() == org.bukkit.Material.RESPAWN_ANCHOR
-                ? BedData.RespawnPointType.ANCHOR
-                : BedData.RespawnPointType.BED);
+        setNewRespawnPoint(p, block, uuid, BedData.resolveType(block));
     }
 
     public void setNewRespawnPoint(Player p, Block block, String uuid, BedData.RespawnPointType respawnPointType) {

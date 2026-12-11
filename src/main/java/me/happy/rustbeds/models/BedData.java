@@ -76,7 +76,11 @@ public class BedData implements Serializable {
     }
 
     public boolean usesCooldown() {
-        return getRespawnPointType() == RespawnPointType.BED;
+        return !isRespawnAnchor();
+    }
+
+    public boolean isStrawBed() {
+        return getRespawnPointType() == RespawnPointType.STRAW_BED;
     }
 
     public String getBedCoords() {
@@ -166,9 +170,11 @@ public class BedData implements Serializable {
             throw new IllegalArgumentException("Missing respawn point type");
         }
         Material material = getBedMaterial();
-        boolean validMaterial = material != null && (isRespawnAnchor()
-                ? material == Material.RESPAWN_ANCHOR
-                : !material.isLegacy() && Tag.BEDS.isTagged(material));
+        boolean validMaterial = material != null && switch (respawnPointType) {
+            case ANCHOR -> material == Material.RESPAWN_ANCHOR;
+            case STRAW_BED -> material == Material.STRAW_BED;
+            case BED -> material != Material.STRAW_BED && !material.isLegacy() && Tag.BEDS.isTagged(material);
+        };
         if (!validMaterial) {
             throw new IllegalArgumentException("Missing or invalid respawn point material");
         }
@@ -193,8 +199,12 @@ public class BedData implements Serializable {
         return world == null ? null : coordinates.in(world);
     }
 
-    private static RespawnPointType resolveType(Block block) {
-        return block.getType() == Material.RESPAWN_ANCHOR ? RespawnPointType.ANCHOR : RespawnPointType.BED;
+    static RespawnPointType resolveType(Block block) {
+        return switch (block.getType()) {
+            case RESPAWN_ANCHOR -> RespawnPointType.ANCHOR;
+            case STRAW_BED -> RespawnPointType.STRAW_BED;
+            default -> RespawnPointType.BED;
+        };
     }
 
     private String normalizeSharedByName(String value) {
@@ -208,6 +218,7 @@ public class BedData implements Serializable {
 
     public enum RespawnPointType {
         BED,
-        ANCHOR
+        ANCHOR,
+        STRAW_BED
     }
 }

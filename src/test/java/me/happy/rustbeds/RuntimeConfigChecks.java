@@ -74,6 +74,10 @@ final class RuntimeConfigChecks {
         assertRejected("safe-location-search:\n  vertical-radius-blocks: .nan\n", "vertical-radius-blocks", previous);
         assertRejected("max-beds: 54\n", "between 0 and 53", previous);
         assertRejected("bed-cooldown: 2147483648\n", "bed-cooldown", previous);
+        assertRejected("straw-beds:\n  usage-mode: combined\n", "straw-beds.usage-mode", previous);
+        assertRejected("straw-beds:\n  joint-use-limit: 0\n", "straw-beds.joint-use-limit", previous);
+        assertRejected("straw-beds:\n  sleep-use-limit: -2\n", "straw-beds.sleep-use-limit", previous);
+        assertRejected("straw-beds:\n  respawn-use-limit: 1.5\n", "straw-beds.respawn-use-limit", previous);
         assertRejected("teleport-provider: unsupported\n", "teleport-provider", previous);
         assertRejected("lang: en-US\n", "must be a bundled language code", previous);
         assertRejected("lang: zzZZ\nallowlist: []\ndenylist: []\n", "unavailable language zzZZ", previous);

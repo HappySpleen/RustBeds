@@ -1,8 +1,11 @@
 package me.happy.rustbeds.listeners;
 
+import com.destroystokyo.paper.event.block.BlockDestroyEvent;
 import me.happy.rustbeds.RustBeds;
 import me.happy.rustbeds.utils.PlayerBedStore.DestroyedPoint;
+import me.happy.rustbeds.utils.StrawBeds;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.data.BlockData;
@@ -45,12 +48,25 @@ public class BedDestroyedListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockBreak(BlockBreakEvent event) {
-        removePointAt(event.getBlock());
+        if (!(event instanceof StrawBeds.WearBreakEvent)) {
+            removePointAt(event.getBlock());
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockBurn(BlockBurnEvent event) {
         removePointAt(event.getBlock());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onNaturalStrawBedBreak(BlockDestroyEvent event) {
+        if (event.getBlock().getType() == Material.STRAW_BED) {
+            queueExplosionCleanup(captureLivePoint(event.getBlock()), List.of(), event);
+        }
+    }
+
+    public void reconcileStrawBed(Block head, String uuid) {
+        reconcile(List.of(DestroyedPoint.at(head, false, uuid)));
     }
 
     @EventHandler(priority = EventPriority.MONITOR)

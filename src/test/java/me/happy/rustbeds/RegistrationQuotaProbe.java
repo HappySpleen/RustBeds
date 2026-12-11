@@ -50,6 +50,21 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
         rustBeds = RustBeds.getInstance();
         Bukkit.getScheduler().runTask(this, () -> {
             try {
+                if (Boolean.getBoolean("rustbeds.probe.sleepsync")) {
+                    SleepSyncChecks.run(this, rustBeds, Bukkit.getWorlds().getFirst(), this::finish);
+                    return;
+                }
+                if (Boolean.getBoolean("rustbeds.probe.straw-beds-restart")) {
+                    StrawBedChecks.verifyRestart(this, rustBeds, Bukkit.getWorlds().getFirst());
+                    getLogger().info("STRAW_BED_RESTART_PROBE_PASSED");
+                    finish(null);
+                    return;
+                }
+                if (Boolean.getBoolean("rustbeds.probe.straw-beds-only")) {
+                    playerWorld = Bukkit.getWorlds().getFirst();
+                    runStrawBedChecks(this::finish);
+                    return;
+                }
                 runChecks();
                 getLogger().info("REGISTRATION_QUOTA_PROBE_PASSED");
                 RegistrationInteractionChecks.run(this, rustBeds, playerWorld);
@@ -114,10 +129,27 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
 
     private void runRespawnSessionChecks(Throwable failure) {
         if (failure == null) {
-            RespawnSessionChecks.run(this, rustBeds, playerWorld, this::finish);
+            runStrawBedChecks(result -> {
+                if (result == null) {
+                    RespawnSessionChecks.run(this, rustBeds, playerWorld, this::finish);
+                } else {
+                    finish(result);
+                }
+            });
         } else {
             finish(failure);
         }
+    }
+
+    private void runStrawBedChecks(java.util.function.Consumer<Throwable> finish) {
+        StrawBedChecks.run(this, rustBeds, playerWorld, result -> {
+            if (result == null) {
+                getLogger().info("STRAW_BED_PROBE_PASSED");
+                RespawnSessionChecks.runStrawBeds(this, rustBeds, playerWorld, finish);
+            } else {
+                finish.accept(result);
+            }
+        });
     }
 
     private void runUpdateCheckerChecks(Throwable failure) {
@@ -314,9 +346,13 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
     }
 
     static Block placeBed(World world, int x) {
+        return placeBed(world, x, Material.RED_BED);
+    }
+
+    static Block placeBed(World world, int x, Material material) {
         Block head = world.getBlockAt(x, 100, 0);
         Block foot = head.getRelative(BlockFace.WEST);
-        Bed bed = (Bed) Bukkit.createBlockData(Material.RED_BED);
+        Bed bed = (Bed) Bukkit.createBlockData(material);
         bed.setFacing(BlockFace.EAST);
         bed.setPart(Bed.Part.HEAD);
         head.setBlockData(bed, false);

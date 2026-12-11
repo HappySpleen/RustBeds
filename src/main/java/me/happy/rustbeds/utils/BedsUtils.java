@@ -78,7 +78,7 @@ public class BedsUtils {
             if (data instanceof RespawnAnchor) {
                 point = block;
             }
-        } else if (data instanceof Bed bed) {
+        } else if (data instanceof Bed bed && (data.getMaterial() == Material.STRAW_BED) == savedPoint.isStrawBed()) {
             BlockFace counterpart = counterpartDirection(bed);
             if (!loadChunks && !world.isChunkLoaded((block.getX() + counterpart.getModX()) >> 4,
                     (block.getZ() + counterpart.getModZ()) >> 4)) {
@@ -228,7 +228,7 @@ public class BedsUtils {
         return head;
     }
 
-    static Block getRegistrationPoint(Block block, BedData.RespawnPointType type) {
+    public static Block getRegistrationPoint(Block block, BedData.RespawnPointType type) {
         if (block == null) {
             return null;
         }
@@ -236,7 +236,9 @@ public class BedsUtils {
         if (type == BedData.RespawnPointType.ANCHOR) {
             return data instanceof RespawnAnchor ? block : null;
         }
-        return data instanceof Bed bed ? getCompleteBedHead(block, bed) : null;
+        boolean straw = type == BedData.RespawnPointType.STRAW_BED;
+        return data instanceof Bed bed && (data.getMaterial() == Material.STRAW_BED) == straw
+                ? getCompleteBedHead(block, bed) : null;
     }
 
     private static Block getCompleteBedHead(Block block, Bed bed) {
@@ -368,6 +370,11 @@ public class BedsUtils {
             maxBeds = maxBedsByPerms;
         }
         return maxBeds;
+    }
+
+    public static int getRegistrationLimit(Player player, BedData.RespawnPointType type) {
+        return type == BedData.RespawnPointType.STRAW_BED
+                ? plugin.getConfig().getInt("straw-beds.max-beds") : getMaxNumberOfBeds(player);
     }
 
     private static String extractMaxCountOverride(String permissionName) {

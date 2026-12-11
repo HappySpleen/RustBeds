@@ -89,6 +89,12 @@ final class RuntimeConfigValidation {
     static void validateBounds(ConfigurationSection config) throws IOException {
         integerRange(config, "max-beds", 0, 53);
         integerRange(config, "bed-cooldown", 0, Integer.MAX_VALUE);
+        integerRange(config, "straw-beds.max-beds", 0, 53);
+        integerRange(config, "straw-beds.bed-cooldown", 0, Integer.MAX_VALUE);
+        requireChoice(config, "straw-beds.usage-mode", "joint", "separate");
+        useLimit(config, "straw-beds.sleep-use-limit");
+        useLimit(config, "straw-beds.respawn-use-limit");
+        useLimit(config, "straw-beds.joint-use-limit");
         integerRange(config, "respawn-menu-open-delay-ticks", 0, Integer.MAX_VALUE);
         integerRange(config, "offline-respawn-point-destroyed-message-delay-ticks", 0, Integer.MAX_VALUE);
         integerRange(config, "respawn-menu-timeout-seconds", 0, Integer.MAX_VALUE);
@@ -106,6 +112,13 @@ final class RuntimeConfigValidation {
 
     private static boolean isInteger(Object value) {
         return value instanceof Integer || value instanceof Long || value instanceof BigInteger;
+    }
+
+    private static void useLimit(ConfigurationSection config, String path) throws IOException {
+        Object value = config.get(path);
+        require(isInteger(value) && (((Number) value).doubleValue() == -1
+                        || inRange((Number) value, 1, Integer.MAX_VALUE)),
+                path, "-1 (unlimited) or a positive whole number up to " + Integer.MAX_VALUE);
     }
 
     private static void integerRange(ConfigurationSection config, String path, int min, int max) throws IOException {

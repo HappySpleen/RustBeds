@@ -221,19 +221,20 @@ public class PlayerUtils {
     }
 
     public static int getPlayerBedsCount(Player player) throws SQLException {
-        return getPlayerBedsCount(player, plugin.getPlayerBedStore().readPlayerBeds(player.getUniqueId()));
+        return getPlayerBedsCount(player, plugin.getPlayerBedStore().readPlayerBeds(player.getUniqueId()), false);
     }
 
-    static int getPlayerBedsCount(Player player, PlayerBedsData playerBedsData) {
+    static int getPlayerBedsCount(Player player, PlayerBedsData playerBedsData, boolean straw) {
         boolean linkWorlds = plugin.getConfig().getBoolean("link-worlds");
-        return countSavedPoints(playerBedsData, linkWorlds ? null : getRespawnWorldName(player));
+        return countSavedPoints(playerBedsData, linkWorlds ? null : getRespawnWorldName(player), straw);
     }
 
-    static int countSavedPoints(PlayerBedsData playerBedsData, String worldName) {
+    static int countSavedPoints(PlayerBedsData playerBedsData, String worldName, boolean straw) {
         int playerBedsCount = 0;
         for (Map.Entry<String, BedData> entry : playerBedsData.getPlayerBedData().entrySet()) {
             BedData bedData = entry.getValue();
-            if (bedData == null || (worldName != null && !bedData.getBedWorld().equalsIgnoreCase(worldName))) {
+            if (bedData == null || bedData.isStrawBed() != straw
+                    || (worldName != null && !bedData.getBedWorld().equalsIgnoreCase(worldName))) {
                 continue;
             }
 
@@ -246,12 +247,19 @@ public class PlayerUtils {
 
     public static void registerRespawnPoint(Player player, Block block, BedData.RespawnPointType type) {
         boolean anchor = type == BedData.RespawnPointType.ANCHOR;
+        boolean straw = type == BedData.RespawnPointType.STRAW_BED;
         if (block == null || block.getWorld() != player.getWorld() || !plugin.isWorldEnabled(block.getWorld().getName())
-                || (anchor && !plugin.getConfig().getBoolean("respawn-anchors-enabled"))) {
+                || (anchor && !plugin.getConfig().getBoolean("respawn-anchors-enabled"))
+                || (straw && !plugin.getConfig().getBoolean("straw-beds.enabled"))) {
             return;
         }
         Block point = getRegistrationPoint(block, type);
         if (point == null) {
+            return;
+        }
+        if (straw && !plugin.getStrawBeds().canProtect(point.getWorld())) {
+            player.sendMessage(ChatColor.RED + plugin.message("straw-bed-protection-unavailable",
+                    "Could not register this Straw Bed. Wake protection is unavailable on this server."));
             return;
         }
         RegistrationStatus status;
@@ -273,8 +281,9 @@ public class PlayerUtils {
             case ALREADY_OWNED -> {
             }
             case LEGACY_PENDING -> sendLegacyImportFailure(player);
-            case AT_LIMIT -> player.sendMessage(ChatColor.RED + plugin.message("max-beds-message",
-                    "You have reached the maximum amount of saved beds."));
+            case AT_LIMIT -> player.sendMessage(ChatColor.RED + (straw
+                    ? plugin.message("max-straw-beds-message", "You have reached the maximum number of saved Straw Beds.")
+                    : plugin.message("max-beds-message", "You have reached the maximum amount of saved beds.")));
             case EXCLUSIVE_OWNER -> player.sendMessage(ChatColor.RED + plugin.message(
                     anchor ? "anchor-already-has-owner" : "bed-already-has-owner",
                     anchor ? "This respawn anchor already belongs to another player."

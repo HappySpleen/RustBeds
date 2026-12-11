@@ -32,6 +32,21 @@ Pass `-MultiverseJar` to run the common checks and require the Multiverse telepo
 
 Each run creates its own `rb-*` directory under the system temporary directory or the specified `-WorkRoot`. Use a short path on Windows to leave room for Paper's nested files. The default server timeout is 180 seconds and can be adjusted with `-TimeoutSeconds`.
 
+## SleepSync compatibility
+
+Pass `-SleepSyncJar` to run only the Straw Bed sleep check with SleepSync's time warp. Leaving during a warp preserves the starting balances. A completed sleep exhausts the sleep pool in Separate and removes the mat in Joint.
+
+```powershell
+./src/test/Run-RegistrationQuotaProbe.ps1 -PaperJar C:/paper/paper-26.3.jar `
+    -SleepSyncJar C:/paper/SleepSync-0.1.0.jar -AcceptEula
+```
+
+For a faster transition that can wake the player before Paper's deep-sleep threshold, pass `-SleepSyncConfig` with a YAML file that sets `defaults.sleep.warmup-seconds` to `1`, `defaults.time-warp.duration-seconds` to `2.0`, and `defaults.time-warp.maximum-clock-rate` to `500.0`. For Joint, pass a RustBeds `-ProbeConfig` with `straw-beds.enabled: true`, `straw-beds.usage-mode: joint`, and `straw-beds.joint-use-limit: 1`.
+
+## Straw Bed restart
+
+Run with `-StrawBedsOnly` and retain the generated server directory. In that directory, set `straw-beds.usage-mode: joint` in `plugins/RustBeds/config.yml`. Restart the same server with the JVM option `-Drustbeds.probe.straw-beds-restart=true` before `-jar paper.jar nogui`. The second run checks Joint at startup, reloads Separate, checks the persisted mats and verifies that native wake protection still applies. Look for `STRAW_BED_RESTART_PROBE_PASSED` in the server log.
+
 ## Results
 
 The 26 common results cover registration and quotas, spawn-event ordering, audit formats, ownership and legacy serialization, config and backup, inventory and admin actions, offline notices, respawn behavior, Bedrock delivery through an isolated Floodgate fixture, and update checks. Multiverse mode adds one result. The runner reports every required result and checks the suite completion marker and server exit status. On failure it shows the first reported probe failure or the first missing result and retains the run directory. Read `stdout.log` and `stderr.log` for server output and `logs/latest.log` when Paper reaches file logging.

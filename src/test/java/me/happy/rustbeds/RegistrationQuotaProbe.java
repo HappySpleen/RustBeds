@@ -25,6 +25,9 @@ import org.bukkit.block.data.type.Bed;
 import org.bukkit.entity.Player;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.SkullMeta;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -44,25 +47,47 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
     private final List<String> messages = new ArrayList<>();
     private World playerWorld;
     private RustBeds rustBeds;
+    private Inventory skinMenu;
+    private boolean finished;
 
     @Override
     public void onEnable() {
         rustBeds = RustBeds.getInstance();
         Bukkit.getScheduler().runTask(this, () -> {
             try {
+                RespawnMenuBudgetChecks.installLocalProfiles(rustBeds);
+                if (Boolean.getBoolean("rustbeds.probe.worldguard")) {
+                    WorldGuardChecks.run(rustBeds, Bukkit.getWorlds().getFirst());
+                    getLogger().info("WORLDGUARD_PROBE_PASSED");
+                    finish(null);
+                    return;
+                }
                 if (Boolean.getBoolean("rustbeds.probe.sleepsync")) {
                     SleepSyncChecks.run(this, rustBeds, Bukkit.getWorlds().getFirst(), this::finish);
                     return;
                 }
                 if (Boolean.getBoolean("rustbeds.probe.straw-beds-restart")) {
-                    StrawBedChecks.verifyRestart(this, rustBeds, Bukkit.getWorlds().getFirst());
-                    getLogger().info("STRAW_BED_RESTART_PROBE_PASSED");
-                    finish(null);
+                    StrawBedChecks.verifyRestart(this, rustBeds, Bukkit.getWorlds().getFirst(), failure -> {
+                        if (failure == null) {
+                            getLogger().info("STRAW_BED_RESTART_PROBE_PASSED");
+                        }
+                        finish(failure);
+                    });
                     return;
                 }
                 if (Boolean.getBoolean("rustbeds.probe.straw-beds-only")) {
                     playerWorld = Bukkit.getWorlds().getFirst();
-                    runStrawBedChecks(this::finish);
+                    runStrawBedChecks(failure -> {
+                        if (failure != null) {
+                            finish(failure);
+                            return;
+                        }
+                        try {
+                            StrawBedChecks.stageRestartWear(this, rustBeds, playerWorld, this::finish);
+                        } catch (Exception | AssertionError | LinkageError stagingFailure) {
+                            finish(stagingFailure);
+                        }
+                    });
                     return;
                 }
                 runChecks();
@@ -88,6 +113,8 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
                 RespawnSafetyChecks.run(rustBeds, playerWorld);
                 getLogger().info("RESPAWN_SAFETY_PROBE_PASSED");
                 RespawnMenuBudgetChecks.run(rustBeds, playerWorld);
+                skinMenu = Bukkit.createInventory(null, 9);
+                rustBeds.getMenuHeads().setHead(skinMenu, 0, playerId, new ItemStack(Material.PLAYER_HEAD));
                 getLogger().info("RESPAWN_MENU_BUDGET_PROBE_PASSED");
                 InventoryDragChecks.run(this);
                 getLogger().info("INVENTORY_DRAG_PROBE_PASSED");
@@ -120,6 +147,12 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
             return;
         }
         getLogger().info("ADMIN_PERMISSION_PROBE_PASSED");
+        var profile = ((SkullMeta) skinMenu.getItem(0).getItemMeta()).getPlayerProfile();
+        if (profile == null || !playerId.equals(profile.getId()) || !profile.hasTextures()) {
+            finish(new AssertionError("Paper did not apply the offline menu skin"));
+            return;
+        }
+        getLogger().info("OFFLINE_MENU_SKIN_PROBE_PASSED");
         if (Bukkit.getPluginManager().isPluginEnabled("Multiverse-Core")) {
             TeleportCompletionChecks.run(this, rustBeds, playerWorld, this::runUpdateCheckerChecks);
         } else {
@@ -165,6 +198,10 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
     }
 
     private void finish(Throwable failure) {
+        if (finished) {
+            return;
+        }
+        finished = true;
         if (failure != null) {
             getLogger().log(Level.SEVERE, "RUSTBEDS_PROBE_FAILED: " + failure, failure);
         } else {
@@ -290,9 +327,9 @@ public final class RegistrationQuotaProbe extends JavaPlugin {
 
     private void requireUnavailableMenus(Player player, String uuid, BedData data) throws Exception {
         var playerStatus = RespawnMenuHandler.class.getDeclaredMethod("createMenuEntry", Player.class, String.class,
-                BedData.class, int.class);
+                BedData.class, int.class, boolean.class);
         playerStatus.setAccessible(true);
-        var row = (BedMenuEntry) playerStatus.invoke(null, player, uuid, data, 1);
+        var row = (BedMenuEntry) playerStatus.invoke(null, player, uuid, data, 1, false);
         require(row.status() == BedStatus.UNVERIFIABLE && row.liveMaterial() == null && row.maxCharges() == 0,
                 "unavailable player menu rows omit live details");
         var adminStatus = AdminBedsMenuHandler.class.getDeclaredMethod("resolveStatus", BedsUtils.PointInspection.class);

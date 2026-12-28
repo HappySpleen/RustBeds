@@ -197,13 +197,17 @@ final class InventoryDragChecks implements Listener {
         final Player player;
 
         PaperMenu(World world) throws Exception {
+            this(world, UUID.randomUUID());
+        }
+
+        PaperMenu(World world, UUID id) throws Exception {
             Class<?> serverType = Class.forName("net.minecraft.server.MinecraftServer");
             Object server = Bukkit.getServer().getClass().getMethod("getServer").invoke(Bukkit.getServer());
             Class<?> levelType = Class.forName("net.minecraft.server.level.ServerLevel");
             Object level = world.getClass().getMethod("getHandle").invoke(world);
             Class<?> profileType = Class.forName("com.mojang.authlib.GameProfile");
             Object profile = profileType.getConstructor(UUID.class, String.class)
-                    .newInstance(UUID.randomUUID(), "RustBedsDrag");
+                    .newInstance(id, "RustBedsDrag");
             Class<?> clientInfoType = Class.forName("net.minecraft.server.level.ClientInformation");
             Object clientInfo = clientInfoType.getMethod("createDefault").invoke(null);
             Class<?> serverPlayerType = Class.forName("net.minecraft.server.level.ServerPlayer");
@@ -239,6 +243,10 @@ final class InventoryDragChecks implements Listener {
 
         int dragMask(int stage) throws Exception {
             return (int) dragMask.invoke(null, stage, 1);
+        }
+
+        void disconnect() throws ReflectiveOperationException {
+            serverPlayer.getClass().getMethod("disconnect").invoke(serverPlayer);
         }
 
         @Override

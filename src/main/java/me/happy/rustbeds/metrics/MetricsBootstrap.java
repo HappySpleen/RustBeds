@@ -13,11 +13,6 @@ public final class MetricsBootstrap {
     }
 
     public static void start(RustBeds plugin) {
-        if (BSTATS_PLUGIN_ID <= 0) {
-            plugin.getLogger().info("bStats metrics are installed but disabled until a plugin ID is configured.");
-            return;
-        }
-
         Metrics metrics = new Metrics(plugin, BSTATS_PLUGIN_ID);
         metrics.addCustomChart(new SimplePie("respawn_anchors_enabled",
                 () -> enabledState(plugin.getConfig().getBoolean("respawn-anchors-enabled"))));

@@ -2,7 +2,7 @@ package me.happy.rustbeds.utils;
 
 import me.happy.rustbeds.RustBeds;
 import org.bukkit.Fluid;
-import org.bukkit.Chunk;
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.WorldBorder;
@@ -83,18 +83,31 @@ public final class RespawnSafetyUtils {
         return new SearchResult(search.best, search.best == null && search.unavailable);
     }
 
-    /** Requests only existing terrain for one selected point. Null means there are no chunks to request. */
+    /** Keep a verified selection available until the teleport provider runs its final checks. */
+    public static void holdSelectedTerrain(Location point) {
+        requestArea(point, false);
+    }
+
+    /** Requests only existing terrain for one point. Null means there are no chunks to request. */
     public static CompletableFuture<Void> requestNearbyChunks(Location point) {
+        return requestArea(point, true);
+    }
+
+    private static CompletableFuture<Void> requestArea(Location point, boolean loadMissing) {
         if (!isUsableLocation(point)) {
             return null;
         }
         RustBeds plugin = RustBeds.getInstance();
         int margin = boundedHorizontalRadius(plugin == null ? DEFAULT_HORIZONTAL_RADIUS
                 : plugin.getSafeLocationHorizontalRadiusBlocks()) + 2;
-        return requestExistingChunks(point, margin);
+        return requestExistingChunks(point, margin, loadMissing);
     }
 
     static CompletableFuture<Void> requestExistingChunks(Location point, int margin) {
+        return requestExistingChunks(point, margin, true);
+    }
+
+    private static CompletableFuture<Void> requestExistingChunks(Location point, int margin, boolean loadMissing) {
         if (!isUsableLocation(point)) {
             return null;
         }
@@ -105,15 +118,49 @@ public final class RespawnSafetyUtils {
         if (blockX < -limit || blockX > limit || blockZ < -limit || blockZ > limit) {
             return null;
         }
-        List<CompletableFuture<Chunk>> requests = new ArrayList<>();
-        for (int x = (blockX - margin) >> 4; x <= (blockX + margin) >> 4; x++) {
-            for (int z = (blockZ - margin) >> 4; z <= (blockZ + margin) >> 4; z++) {
-                if (!world.isChunkLoaded(x, z)) {
-                    requests.add(world.getChunkAtAsync(x, z, false));
+        List<CompletableFuture<?>> requests = new ArrayList<>();
+        var hold = margin > 0 ? new BedsUtils.TerrainHold() : null;
+        try {
+            for (int x = (blockX - margin) >> 4; x <= (blockX + margin) >> 4; x++) {
+                for (int z = (blockZ - margin) >> 4; z <= (blockZ + margin) >> 4; z++) {
+                    if (world.isChunkLoaded(x, z)) {
+                        if (hold != null) {
+                            hold.retain(world, x, z);
+                        }
+                    } else if (loadMissing) {
+                        var load = world.getChunkAtAsync(x, z, false);
+                        requests.add(hold == null ? load : load.thenAccept(chunk -> {
+                            // Paper completes chunk requests on the server thread.
+                            if (chunk != null) {
+                                hold.retain(world, chunk.getX(), chunk.getZ());
+                            }
+                        }));
+                    }
                 }
             }
+        } catch (RuntimeException failure) {
+            if (hold != null) {
+                hold.finish();
+            }
+            throw failure;
         }
-        return requests.isEmpty() ? null : CompletableFuture.allOf(requests.toArray(CompletableFuture[]::new));
+        if (requests.isEmpty()) {
+            if (hold != null) {
+                hold.finish();
+            }
+            return null;
+        }
+        var all = CompletableFuture.allOf(requests.toArray(CompletableFuture[]::new));
+        if (hold != null) {
+            all.whenComplete((ignored, failure) -> {
+                if (Bukkit.isPrimaryThread()) {
+                    hold.finish();
+                } else if (RustBeds.getInstance().isEnabled()) {
+                    Bukkit.getScheduler().runTask(RustBeds.getInstance(), hold::finish);
+                }
+            });
+        }
+        return all;
     }
 
     public static boolean hasSafeRespawnLocation(Location pointLocation, Location preferredLocation) {

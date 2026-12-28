@@ -45,6 +45,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
@@ -82,6 +83,7 @@ public class AdminBedsMenuHandler implements Listener {
     private static final int ACTION_BACK_SLOT = 18;
 
     private static RustBeds plugin;
+    private static final Map<UUID, Object> displayRequests = new WeakHashMap<>();
     private final JavaMenuClicks javaClicks = new JavaMenuClicks();
 
     public AdminBedsMenuHandler(RustBeds plugin) {
@@ -141,6 +143,32 @@ public class AdminBedsMenuHandler implements Listener {
             return;
         }
 
+        Runnable render = () -> renderOwnerPage(admin, ownerId, owner, ownerPage, details);
+        if (!waitForAdminDisplay(admin, ownerPage.entries(), render)) {
+            render.run();
+        }
+    }
+
+    private static boolean waitForAdminDisplay(Player admin, List<BedMenuEntry> entries, Runnable render) {
+        Object request = new Object();
+        displayRequests.put(admin.getUniqueId(), request);
+        var view = admin.getOpenInventory();
+        var sameForm = plugin.getBedrockMenus().captureView(admin);
+        var config = plugin.getConfig();
+        BooleanSupplier current = () -> admin.isConnected() && displayRequests.get(admin.getUniqueId()) == request
+                && admin.getOpenInventory() == view && sameForm.getAsBoolean() && plugin.getConfig() == config
+                && plugin.hasAdminPermission(admin) && RespawnMenuHandler.canOpenManagement(admin);
+        return BedMenuEntry.waitForVisiblePoints(entries, false, current, entry -> {
+            var inspection = inspectLoadedRespawnPoint(entry.bedData(), entry.uuid());
+            var data = inspection.blockData();
+            return entry.withObservation(resolveStatus(inspection), 0L, data,
+                    BedMenuEntry.observeStrawUses(plugin, entry.uuid(), entry.bedData(),
+                            data == null ? null : data.getMaterial()));
+        }, render);
+    }
+
+    private static void renderOwnerPage(Player admin, UUID ownerId, OfflinePlayer owner, OwnerBedPage ownerPage,
+            boolean details) {
         int page = ownerPage.page();
         List<BedMenuEntry> entries = ownerPage.entries();
         AdminBedsMenuHolder holder = new AdminBedsMenuHolder(admin.getUniqueId(), AdminBedsMenuHolder.ViewType.BED_LIST,
@@ -177,6 +205,15 @@ public class AdminBedsMenuHandler implements Listener {
             return;
         }
 
+        var entries = new ArrayList<>(List.of(entry));
+        Runnable render = () -> renderAdminActions(admin, ownerId, owner, returnPage, bedUuid, entries.getFirst(), details);
+        if (!waitForAdminDisplay(admin, entries, render)) {
+            render.run();
+        }
+    }
+
+    private static void renderAdminActions(Player admin, UUID ownerId, OfflinePlayer owner, int returnPage,
+            String bedUuid, BedMenuEntry entry, boolean details) {
         AdminBedsMenuHolder holder = new AdminBedsMenuHolder(admin.getUniqueId(), AdminBedsMenuHolder.ViewType.ACTIONS,
                 returnPage, 0, ownerId, bedUuid);
         String title = formatActionMenuTitle(entry);
@@ -327,7 +364,8 @@ public class AdminBedsMenuHandler implements Listener {
             };
         }
 
-        if (slot == PREVIOUS_PAGE_SLOT || slot == NEXT_PAGE_SLOT || slot == PRIMARY_ACTION_SLOT || slot == CLOSE_SLOT) {
+        if (slot == PREVIOUS_PAGE_SLOT || slot == NEXT_PAGE_SLOT || slot == CLOSE_SLOT
+                || (slot == PRIMARY_ACTION_SLOT && viewType != AdminBedsMenuHolder.ViewType.OWNER_LIST)) {
             return new Selection(slot, null);
         }
         if (item == null || !item.hasItemMeta()) {
@@ -408,7 +446,7 @@ public class AdminBedsMenuHandler implements Listener {
     private static void handleOwnerListClick(Player admin, int slot, String rowId, AdminBedsMenuHolder holder) {
         switch (slot) {
             case PREVIOUS_PAGE_SLOT -> openOwnerMenu(admin, holder.getPage() - 1);
-            case PRIMARY_ACTION_SLOT, CLOSE_SLOT -> admin.closeInventory();
+            case CLOSE_SLOT -> admin.closeInventory();
             case NEXT_PAGE_SLOT -> openOwnerMenu(admin, holder.getPage() + 1);
             default -> {
                 UUID ownerId = parseUuid(rowId);
@@ -592,7 +630,8 @@ public class AdminBedsMenuHandler implements Listener {
 
         for (int slot = 0; slot < owners.size(); slot++) {
             OfflinePlayer owner = owners.get(slot);
-            inventory.setItem(slot, createOwnerItem(owner, counts.getOrDefault(owner.getUniqueId(), 0)));
+            plugin.getMenuHeads().setHead(inventory, slot, owner.getUniqueId(),
+                    createOwnerItem(owner, counts.getOrDefault(owner.getUniqueId(), 0)));
         }
 
         if (page > 0) {
@@ -611,9 +650,6 @@ public class AdminBedsMenuHandler implements Listener {
                         .replace("{1}", Integer.toString(page + 1))
                         .replace("{2}", Integer.toString(totalPages)),
                 lore));
-        inventory.setItem(PRIMARY_ACTION_SLOT, createControlItem(Material.BARRIER,
-                ChatColor.RED + plugin.message("manage-menu-close", "Close menu"),
-                List.of(ChatColor.GRAY + plugin.message("manage-menu-close-lore", "Close the beds management menu."))));
         inventory.setItem(CLOSE_SLOT, createControlItem(Material.BARRIER,
                 ChatColor.RED + plugin.message("manage-menu-close", "Close menu"),
                 List.of(ChatColor.GRAY + plugin.message("manage-menu-close-lore", "Close the beds management menu."))));
@@ -698,7 +734,8 @@ public class AdminBedsMenuHandler implements Listener {
         int startIndex = page * PAGE_SIZE;
         int endIndex = Math.min(startIndex + PAGE_SIZE, targets.size());
         for (int slot = 0; slot + startIndex < endIndex; slot++) {
-            inventory.setItem(slot, createTeleportTargetItem(targets.get(startIndex + slot)));
+            var target = targets.get(startIndex + slot);
+            plugin.getMenuHeads().setHead(inventory, slot, target.getUniqueId(), createTeleportTargetItem(target));
         }
 
         if (page > 0) {
@@ -741,7 +778,8 @@ public class AdminBedsMenuHandler implements Listener {
         int startIndex = page * PAGE_SIZE;
         int endIndex = Math.min(startIndex + PAGE_SIZE, targets.size());
         for (int slot = 0; slot + startIndex < endIndex; slot++) {
-            inventory.setItem(slot, createGrantTargetItem(targets.get(startIndex + slot)));
+            var target = targets.get(startIndex + slot);
+            plugin.getMenuHeads().setHead(inventory, slot, target.getUniqueId(), createGrantTargetItem(target));
         }
 
         if (page > 0) {
@@ -782,7 +820,6 @@ public class AdminBedsMenuHandler implements Listener {
     private static ItemStack createOwnerItem(OfflinePlayer owner, int count) {
         ItemStack item = new ItemStack(Material.PLAYER_HEAD, 1);
         SkullMeta meta = (SkullMeta) item.getItemMeta();
-        meta.setOwningPlayer(owner);
         MenuItems.setName(meta, (owner.isOnline() ? ChatColor.GREEN : ChatColor.RED)
                 + PlayerUtils.getOfflinePlayerName(owner));
         MenuItems.setLore(meta, List.of(
@@ -823,6 +860,8 @@ public class AdminBedsMenuHandler implements Listener {
             case AVAILABLE -> lore.add(ChatColor.GREEN + plugin.message("bed-action-ready", "Ready to manage."));
             case DEPLETED -> lore.add(ChatColor.RED + plugin.message("respawn-anchor-depleted",
                     "This respawn anchor has no charges."));
+            case UNLOADED -> lore.add(ChatColor.GRAY + plugin.message("respawn-menu-point-retry",
+                    "Area unloaded. Select to retry the check."));
             case MISSING, UNVERIFIABLE -> lore.add(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
         }
         MenuItems.setLore(meta, lore);
@@ -833,7 +872,6 @@ public class AdminBedsMenuHandler implements Listener {
     private static ItemStack createTeleportTargetItem(Player target) {
         ItemStack item = new ItemStack(Material.PLAYER_HEAD, 1);
         SkullMeta meta = (SkullMeta) item.getItemMeta();
-        meta.setOwningPlayer(target);
         MenuItems.setName(meta, ChatColor.GREEN + target.getName());
         MenuItems.setLore(meta, List.of(ChatColor.GRAY + plugin.message("admin-beds-target-click",
                 "Click to teleport this player to the bed.")));
@@ -846,7 +884,6 @@ public class AdminBedsMenuHandler implements Listener {
     private static ItemStack createGrantTargetItem(OfflinePlayer target) {
         ItemStack item = new ItemStack(Material.PLAYER_HEAD, 1);
         SkullMeta meta = (SkullMeta) item.getItemMeta();
-        meta.setOwningPlayer(target);
         MenuItems.setName(meta, (target.isOnline() ? ChatColor.GREEN : ChatColor.RED)
                 + PlayerUtils.getOfflinePlayerName(target));
         MenuItems.setLore(meta, List.of(ChatColor.GRAY + plugin.message("admin-beds-give-target-click",
@@ -1151,13 +1188,15 @@ public class AdminBedsMenuHandler implements Listener {
 
     private static BedMenuEntry createOwnerBedEntry(Map.Entry<String, BedData> point, int index) {
         var inspection = inspectLoadedRespawnPoint(point.getValue(), point.getKey());
+        var data = inspection.blockData();
         return BedMenuEntry.create(plugin, point.getKey(), point.getValue(), index, resolveStatus(inspection), 0L,
-                inspection.blockData());
+                data, BedMenuEntry.observeStrawUses(plugin, point.getKey(), point.getValue(),
+                        data == null ? null : data.getMaterial()));
     }
 
     private static BedStatus resolveStatus(PointInspection inspection) {
         if (inspection.presence() == Presence.UNVERIFIABLE) {
-            return BedStatus.UNVERIFIABLE;
+            return inspection.chunkUnloaded() ? BedStatus.UNLOADED : BedStatus.UNVERIFIABLE;
         }
         if (inspection.presence() == Presence.ABSENT) {
             return BedStatus.MISSING;
@@ -1182,6 +1221,8 @@ public class AdminBedsMenuHandler implements Listener {
                         "This respawn anchor has no charges."));
                 lore.add(ChatColor.YELLOW + plugin.message("manage-menu-click-manage", "Click to manage this bed."));
             }
+            case UNLOADED -> lore.add(ChatColor.GRAY + plugin.message("respawn-menu-point-retry",
+                    "Area unloaded. Select to retry the check."));
             case MISSING, UNVERIFIABLE -> lore.add(ChatColor.RED + entry.status().pointUnavailableMessage(plugin));
         }
         return lore;

@@ -1,4 +1,4 @@
-"""Exercise stable release publication against an in-memory GitHub API."""
+"""Exercise stable release resolution and publication without contacting GitHub."""
 
 from copy import deepcopy
 import importlib.util
@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -22,6 +23,95 @@ TAG = "v1.2.3"
 JAR = "RustBeds-1.2.3.jar"
 RELEASES = "repos/local/RustBeds/releases"
 RELEASE = f"{RELEASES}/1"
+
+
+class ResolveTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name)
+        self.git("init", "--quiet")
+        self.git("config", "user.name", "Release fixture")
+        self.git("config", "user.email", "fixture@example.test")
+
+    def git(self, *args):
+        return subprocess.check_output(("git", *args), cwd=self.repo, text=True).strip()
+
+    def commit(self, version, on_main):
+        (self.repo / "pom.xml").write_text(
+            '<project xmlns="http://maven.apache.org/POM/4.0.0">'
+            f"<version>{version}</version></project>",
+            encoding="utf-8",
+        )
+        self.git("add", "pom.xml")
+        self.git("commit", "--quiet", "--allow-empty", "-m", version)
+        commit = self.git("rev-parse", "HEAD")
+        if on_main:
+            self.git("update-ref", stable.UPSTREAM_MAIN, commit)
+        return commit
+
+    def resolve(self, event, ref, requested_tag="", before=""):
+        output = self.repo / "outputs.txt"
+        result = subprocess.run(
+            (sys.executable, stable.__file__, "resolve"), cwd=self.repo, text=True, capture_output=True,
+            env={**os.environ, "GITHUB_SHA": self.git("rev-parse", "HEAD"), "GITHUB_EVENT_NAME": event,
+                 "GITHUB_REF_TYPE": "tag" if ref.startswith("v") else "branch", "GITHUB_REF_NAME": ref,
+                 "BEFORE_SHA": before, "REQUESTED_TAG": requested_tag, "GITHUB_OUTPUT": str(output)},
+        )
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
+        return result, values
+
+    def test_new_snapshot_is_rejected_for_push_dispatch_and_tag(self):
+        self.commit("1.2.3-SNAPSHOT", on_main=True)
+        self.git("tag", "v1.2.3-SNAPSHOT")
+        for event, ref in (("push", "main"), ("push", "v1.2.3-SNAPSHOT"), ("workflow_dispatch", "main")):
+            with self.subTest(event=event, ref=ref):
+                if event == "workflow_dispatch":
+                    self.git("tag", "-d", "v1.2.3-SNAPSHOT")
+                result, values = self.resolve(event, ref, "v1.2.3-SNAPSHOT")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires a final Maven version", result.stderr)
+                self.assertEqual(values, {})
+
+    def test_new_off_main_dispatch_and_tag_are_rejected(self):
+        self.commit("1.2.2", on_main=True)
+        self.commit("1.2.3", on_main=False)
+        result, values = self.resolve("workflow_dispatch", "candidate", TAG)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(stable.UPSTREAM_MAIN, result.stderr)
+        self.assertEqual(values, {})
+        self.git("tag", TAG)
+        result, values = self.resolve("push", TAG)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(stable.UPSTREAM_MAIN, result.stderr)
+        self.assertEqual(values, {})
+
+    def test_existing_off_main_annotated_tag_is_verification_only(self):
+        self.commit("1.2.2", on_main=True)
+        historical = self.commit("1.2.3-legacy", on_main=False)
+        self.git("tag", "-a", "v1.2.3-legacy", "-m", "Historical")
+        self.commit("1.2.4", on_main=False)
+        result, values = self.resolve("workflow_dispatch", "main", "v1.2.3-legacy")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(values, {"should_release": "true", "tag": "v1.2.3-legacy", "commit": historical,
+                                  "create_tag": "false", "historical": "true", "verify_only": "true"})
+
+    def test_unchanged_snapshot_push_still_skips(self):
+        before = self.commit("1.2.3-SNAPSHOT", on_main=True)
+        self.commit("1.2.3-SNAPSHOT", on_main=True)
+        result, values = self.resolve("push", "main", before=before)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(values, {"should_release": "false"})
+
+    def test_main_ancestor_can_be_released(self):
+        candidate = self.commit("1.2.3", on_main=True)
+        self.commit("1.2.4-SNAPSHOT", on_main=True)
+        self.git("checkout", "--quiet", "--detach", candidate)
+        result, values = self.resolve("workflow_dispatch", "main", TAG)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(values["commit"], candidate)
+        self.assertEqual(values["create_tag"], "true")
+        self.assertEqual(values["verify_only"], "false")
 
 
 class GitHub:
@@ -117,7 +207,7 @@ class StableReleaseTests(unittest.TestCase):
             pack.writestr("manifest.json", "{}")
         (self.bundle / stable.NOTES).write_text("Version notes.", encoding="utf-8")
         self.github = GitHub()
-        self.env = {"GITHUB_REPOSITORY": "local/RustBeds", "CREATE_TAG": "true"}
+        self.env = {"GITHUB_REPOSITORY": "local/RustBeds", "CREATE_TAG": "true", "VERIFY_ONLY": "false"}
         self.start_patch(patch.object(stable.subprocess, "check_output", self.github.command))
         self.start_patch(patch.dict(os.environ, self.env))
         self.seal()
@@ -225,10 +315,24 @@ class StableReleaseTests(unittest.TestCase):
         self.publish()
         self.github.release.update(body="Original historical release notes.", name="RustBeds 1.2.3")
         self.github.writes.clear()
+        os.environ["VERIFY_ONLY"] = "true"
         self.publish()
         self.github.assets[JAR][0]["digest"] = stable.digest(b"incorrect digest")
         with self.assertRaisesRegex(ValueError, "reported digest"):
             self.publish()
+        self.assertEqual(self.github.writes, [])
+
+    def test_verification_only_cannot_create_or_resume_release(self):
+        with patch.dict(os.environ, {"VERIFY_ONLY": "true"}):
+            with self.assertRaisesRegex(ValueError, "No published stable release"):
+                self.publish()
+            self.assertEqual(self.github.writes, [])
+        self.publish()
+        self.github.release["draft"] = True
+        self.github.writes.clear()
+        with patch.dict(os.environ, {"VERIFY_ONLY": "true"}):
+            with self.assertRaisesRegex(ValueError, "No published stable release"):
+                self.publish()
         self.assertEqual(self.github.writes, [])
 
     def test_listing_failure_is_not_mistaken_for_an_absent_release(self):

@@ -15,6 +15,8 @@ from zipfile import BadZipFile, ZipFile
 
 
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.-]+)?"
+STABLE_VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
+UPSTREAM_MAIN = "refs/remotes/origin/main"
 SHA256 = r"sha256:[0-9a-f]{64}"
 PACK = "RustBeds-Bedrock-Details.mcpack"
 NOTES = "release-notes.md"
@@ -75,10 +77,21 @@ def resolve():
         historical = not git_exists("cat-file", "-e", f"{commit}:.github/scripts/check-release-requirements.py")
     if pom_version(git("show", f"{commit}:pom.xml")) != version:
         raise ValueError(f"Release tag {tag} does not match the Maven project version at {commit}.")
+
+    eligibility_error = None
+    if not re.fullmatch(STABLE_VERSION, version):
+        eligibility_error = f"A new stable release requires a final Maven version, found {version}."
+    elif not git_exists("merge-base", "--is-ancestor", commit, UPSTREAM_MAIN):
+        eligibility_error = f"A new stable release requires a commit reachable from {UPSTREAM_MAIN}, found {commit}."
+    if eligibility_error:
+        if not use_existing:
+            raise ValueError(eligibility_error)
+        print(f"::notice::{eligibility_error} Checking the existing release without publishing.")
     output(
         should_release="true", tag=tag, commit=commit,
         create_tag=str(not (use_existing or tag_push)).lower(),
         historical=str(historical).lower(),
+        verify_only=str(eligibility_error is not None).lower(),
     )
 
 
@@ -243,6 +256,10 @@ def require_release(release, tag, version, draft):
 
 
 def publish(bundle, tag, commit):
+    verification_mode = os.environ["VERIFY_ONLY"]
+    if verification_mode not in ("true", "false"):
+        raise ValueError("Missing or invalid stable release verification mode.")
+    verify_only = verification_mode == "true"
     manifest = read_bundle(bundle, tag, commit)
     digests = {name: sha256 for name, sha256 in manifest["files"].items() if name != NOTES}
     version = tag[1:]
@@ -253,6 +270,8 @@ def publish(bundle, tag, commit):
     existing = [release for release in list_all(releases) if release["tag_name"] == tag]
     if len(existing) > 1:
         raise ValueError(f"More than one release uses {tag}.")
+    if verify_only and not existing:
+        raise ValueError(f"No published stable release for {tag} to verify.")
 
     target = tag_target(repo, tag)
     if target is None and not existing and os.environ["CREATE_TAG"] == "true":
@@ -264,6 +283,8 @@ def publish(bundle, tag, commit):
     if existing:
         endpoint = f"{releases}/{existing[0]['id']}"
         release = api(endpoint)
+        if verify_only and release["draft"]:
+            raise ValueError(f"No published stable release for {tag} to verify.")
         assets = list_all(f"{endpoint}/assets")
         if not release["draft"]:
             actual = asset_digests(assets, digests.keys())

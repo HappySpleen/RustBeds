@@ -17,6 +17,7 @@ import org.bukkit.permissions.PermissionAttachmentInfo;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -100,6 +101,20 @@ public class BedsUtils {
         }
     }
 
+    /** Include the neighboring collision shapes needed to verify a safe landing on the death screen. */
+    public static boolean waitForRespawnArea(BedData point, BooleanSupplier current, Runnable retry) {
+        var chunks = RespawnSafetyUtils.requestNearbyChunks(point.getBedLocation());
+        if (chunks == null) {
+            return false;
+        }
+        resumeAfterChunks(chunks, System.nanoTime() + TimeUnit.SECONDS.toNanos(5), () -> {
+            if (current.getAsBoolean()) {
+                retry.run();
+            }
+        });
+        return true;
+    }
+
     /** Waits for existing chunks containing the selected point and, for a bed, its other half. */
     public static boolean waitForPointPresence(BedData point, BooleanSupplier isCurrent, Runnable retry) {
         Location location = point.getBedLocation();
@@ -164,6 +179,29 @@ public class BedsUtils {
             }
         });
         return true;
+    }
+
+    /** Paper can unload one half while an adjacent chunk is still arriving. Only pin existing, loaded terrain. */
+    static final class TerrainHold {
+        private final ArrayList<HeldChunk> held = new ArrayList<>();
+        private boolean finished;
+
+        void retain(World world, int x, int z) {
+            if (!finished && plugin.isEnabled() && world.isChunkLoaded(x, z)) {
+                var chunk = new HeldChunk(world, x, z);
+                if (holdLoadedChunk(chunk)) {
+                    held.add(chunk);
+                }
+            }
+        }
+
+        void finish() {
+            finished = true;
+            if (!held.isEmpty() && plugin.isEnabled()) {
+                // The teleport provider rechecks the destination on the next tick.
+                Bukkit.getScheduler().runTaskLater(plugin, () -> held.forEach(BedsUtils::releaseChunk), 2L);
+            }
+        }
     }
 
     private static boolean holdLoadedChunk(HeldChunk chunk) {

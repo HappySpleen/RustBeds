@@ -26,6 +26,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       commit: ${{ steps.release.outputs.commit }}
       create_tag: ${{ steps.release.outputs.create_tag }}
+      verify_only: ${{ steps.release.outputs.verify_only }}
       manifest_digest: ${{ steps.bundle.outputs.manifest_digest }}
       artifact_id: ${{ steps.artifact.outputs.artifact-id }}
 
@@ -43,6 +44,10 @@ jobs:
           REQUESTED_TAG: ${{ inputs.tag }}
           BEFORE_SHA: ${{ github.event.before }}
         run: python3 .github/scripts/publish-stable-release.py resolve
+
+      - name: Run stable release tests
+        if: steps.release.outputs.should_release == 'true'
+        run: python3 .github/scripts/test-stable-release.py
 
       - name: Checkout release commit
         if: steps.release.outputs.should_release == 'true'
@@ -113,5 +118,6 @@ jobs:
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
           RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
           CREATE_TAG: ${{ needs.build.outputs.create_tag }}
+          VERIFY_ONLY: ${{ needs.build.outputs.verify_only }}
           MANIFEST_DIGEST: ${{ needs.build.outputs.manifest_digest }}
         run: python3 .github/scripts/publish-stable-release.py publish "$RUNNER_TEMP/stable-release"

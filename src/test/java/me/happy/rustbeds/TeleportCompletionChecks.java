@@ -29,15 +29,19 @@ import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.mvplugins.multiverse.external.paperlib.PaperLib;
+import me.happy.rustbeds.utils.TeleportUtils;
 import org.mvplugins.multiverse.external.paperlib.environments.Environment;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
 import static me.happy.rustbeds.RegistrationQuotaProbe.require;
@@ -68,6 +72,7 @@ final class TeleportCompletionChecks {
     private int previousHorizontalRadius;
     private double previousVerticalRadius;
     private long delayAfterStep = 3L;
+    private final AtomicReference<Throwable> callbackFailure = new AtomicReference<>();
     private Runnable restoreTransport = () -> {};
 
     private TeleportCompletionChecks(JavaPlugin probe, RustBeds plugin, World world) throws Exception {
@@ -137,21 +142,45 @@ final class TeleportCompletionChecks {
     }
 
     private void runStep(ArrayDeque<Step> steps, Consumer<Throwable> finish) {
+        Throwable failure = callbackFailure.get();
+        if (failure != null) {
+            finishStage(finish, failure);
+            return;
+        }
         try {
             Step next = steps.pollFirst();
             if (next == null) {
-                restoreTransport.run();
-                probe.getLogger().info("TELEPORT_COMPLETION_PROBE_PASSED");
-                finish.accept(null);
+                finishStage(finish, null);
                 return;
             }
             next.run();
             Bukkit.getScheduler().runTaskLater(probe, () -> runStep(steps, finish), delayAfterStep);
             delayAfterStep = 3L;
-        } catch (Exception | AssertionError | LinkageError failure) {
-            restoreTransport.run();
-            finish.accept(failure);
+        } catch (Exception | AssertionError | LinkageError stepFailure) {
+            callbackFailure.compareAndSet(null, stepFailure);
+            finishStage(finish, callbackFailure.get());
         }
+    }
+
+    private void finishStage(Consumer<Throwable> finish, Throwable failure) {
+        try {
+            restoreTransport.run();
+        } catch (RuntimeException | AssertionError | LinkageError cleanupFailure) {
+            if (failure == null) {
+                failure = cleanupFailure;
+            } else {
+                failure.addSuppressed(cleanupFailure);
+            }
+        } finally {
+            if (inFlight != null) {
+                TeleportUtils.forget(player);
+                inFlight.complete(false);
+            }
+        }
+        if (failure == null) {
+            probe.getLogger().info("TELEPORT_COMPLETION_PROBE_PASSED");
+        }
+        finish.accept(failure);
     }
 
     private void vanillaCancelled() throws Exception {
@@ -184,22 +213,47 @@ final class TeleportCompletionChecks {
     private void delayedBedFailure() throws Exception {
         // PaperLib may use a synchronous transport on newer version strings. Exercise the real
         // Multiverse completion chain with a future whose result the test can delay on any Paper build.
+        restoreTransport = controlMultiverse(
+                (actor, location) -> actor == player ? delayedTeleport(location) : null,
+                failure -> callbackFailure.compareAndSet(null, failure));
+        pendingRespawn();
+        select(bedId);
+    }
+
+    // A null decision leaves the request with the original PaperLib transport.
+    static Runnable controlMultiverse(BiFunction<Player, Location, CompletableFuture<Boolean>> move,
+            Consumer<Throwable> fail) throws ReflectiveOperationException {
         var environment = PaperLib.getEnvironment();
         var field = Environment.class.getDeclaredField("asyncTeleportHandler");
         field.setAccessible(true);
         var original = field.get(environment);
         Object controlled = Proxy.newProxyInstance(field.getType().getClassLoader(),
-                new Class<?>[] {field.getType()}, (proxy, method, args) -> delayedTeleport((Location) args[1]));
+                new Class<?>[] {field.getType()}, (proxy, method, args) -> {
+                    if (method.getName().equals("teleportAsync") && args[0] instanceof Player actor) {
+                        try {
+                            var result = move.apply(actor, (Location) args[1]);
+                            if (result != null) {
+                                return result;
+                            }
+                        } catch (RuntimeException | AssertionError | LinkageError failure) {
+                            fail.accept(failure);
+                            return CompletableFuture.completedFuture(false);
+                        }
+                    }
+                    try {
+                        return method.invoke(original, args);
+                    } catch (InvocationTargetException exception) {
+                        throw exception.getCause();
+                    }
+                });
         field.set(environment, controlled);
-        restoreTransport = () -> {
+        return () -> {
             try {
                 field.set(environment, original);
             } catch (IllegalAccessException exception) {
                 throw new AssertionError(exception);
             }
         };
-        pendingRespawn();
-        select(bedId);
     }
 
     private void verifyBedStillPending() throws Exception {

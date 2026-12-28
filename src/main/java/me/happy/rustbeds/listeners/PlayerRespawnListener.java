@@ -69,7 +69,8 @@ public class PlayerRespawnListener implements Listener {
         boolean skyRequested = plugin.getConfig().getBoolean("spawn-on-sky")
                 && world.getEnvironment() == Environment.NORMAL;
         Location destination = beginRespawnMenu(player, defaultRespawn,
-                plugin.getConfig().getLong("respawn-menu-open-delay-ticks"), skyRequested, deathLocation);
+                plugin.getConfig().getLong("respawn-menu-open-delay-ticks"), skyRequested, deathLocation,
+                e.getRespawnReason() == RespawnReason.END_PORTAL);
         if (!destination.equals(incoming)) {
             e.setRespawnLocation(destination);
         }

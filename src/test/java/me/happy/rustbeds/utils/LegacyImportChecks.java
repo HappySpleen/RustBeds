@@ -17,6 +17,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -34,6 +35,8 @@ public final class LegacyImportChecks {
     private static final String OWNERSHIP_MARKER = "legacy-bed-ownership-yaml-migrated";
     private static final String ANCHOR_MARKER = "legacy-respawn-anchor-yaml-migrated";
     private static final String DISCOVERY_MARKER = "legacy-player-discovery-complete";
+    private static final String PARTIAL_ANCHOR_INDEX = "CREATE UNIQUE INDEX IDX_RESPAWN_ANCHORS_LOCATION_KEY "
+            + "ON respawn_anchors(location_key) WHERE location_key LIKE 'world-a;%'";
 
     private final RustBeds plugin;
     private final PlayerBedStore beds;
@@ -60,6 +63,7 @@ public final class LegacyImportChecks {
             try (var reads = new LegacyReads(plugin, world, List.of())) {
                 checks.ownershipYaml(reads);
             }
+            checks.anchorIndexUpgrade();
             checks.anchorYaml();
         }
     }
@@ -326,6 +330,176 @@ public final class LegacyImportChecks {
                 "malformed ownership YAML cannot apply any removals or completion marker");
     }
 
+    private void anchorIndexUpgrade() throws Exception {
+        require(!hasNamedAnchorIndex(observer), "fresh Paper database has no redundant anchor index");
+        checkAnchorLocationUniqueness(observer);
+
+        execute("CREATE UNIQUE INDEX idx_respawn_anchors_location_key ON respawn_anchors(location_key)");
+        execute("INSERT INTO respawn_anchors VALUES ('installed-anchor', 'installed.world;1;64;2')");
+        anchors.close();
+        anchors.reload();
+        require(!hasNamedAnchorIndex(observer), "reopening the installed database retired its duplicate index");
+        anchors.reload();
+        require(!hasNamedAnchorIndex(observer)
+                        && "installed.world;1;64;2".equals(anchorLocation("installed-anchor")),
+                "repeated initialization kept the equivalent constraint and installed anchor");
+        checkAnchorLocationUniqueness(observer);
+
+        for (boolean partial : List.of(false, true)) {
+            checkMissingAnchorIndex(partial, false);
+            checkMissingAnchorIndex(partial, true);
+        }
+
+        var initializeSchema = RespawnAnchorStore.class.getDeclaredMethod("initializeSchema", Connection.class);
+        initializeSchema.setAccessible(true);
+        for (String constraint : List.of("", ", UNIQUE(location_key, anchor_uuid)",
+                ", UNIQUE(location_key COLLATE NOCASE)")) {
+            try (Connection older = DriverManager.getConnection("jdbc:sqlite::memory:");
+                 var statement = older.createStatement()) {
+                statement.executeUpdate("CREATE TABLE respawn_anchors (anchor_uuid TEXT PRIMARY KEY, "
+                        + "location_key TEXT NOT NULL" + constraint + ")");
+                statement.executeUpdate("CREATE UNIQUE INDEX idx_respawn_anchors_location_key "
+                        + "ON respawn_anchors(location_key)");
+                statement.executeUpdate("INSERT INTO respawn_anchors VALUES ('older-anchor', 'older.world;1;64;2')");
+                initializeSchema.invoke(null, older);
+                initializeSchema.invoke(null, older);
+                require(hasNamedAnchorIndex(older), "older schema retained its distinct named anchor index");
+                require("older.world;1;64;2".equals(anchorLocation(older, "older-anchor")),
+                        "repeated initialization preserved the older anchor");
+                checkAnchorLocationUniqueness(older);
+            }
+        }
+        for (String constraint : List.of("", ", UNIQUE(location_key)")) {
+            try (Connection unusual = DriverManager.getConnection("jdbc:sqlite::memory:");
+                 var statement = unusual.createStatement()) {
+                statement.executeUpdate("CREATE TABLE respawn_anchors (anchor_uuid TEXT PRIMARY KEY, "
+                        + "location_key TEXT NOT NULL" + constraint + ")");
+                statement.executeUpdate(PARTIAL_ANCHOR_INDEX);
+                initializeSchema.invoke(null, unusual);
+                initializeSchema.invoke(null, unusual);
+                try (var rows = statement.executeQuery("""
+                        SELECT sql FROM sqlite_schema WHERE name = 'IDX_RESPAWN_ANCHORS_LOCATION_KEY'
+                        """)) {
+                    require(rows.next() && PARTIAL_ANCHOR_INDEX.equals(rows.getString(1)),
+                            "initialization preserved the non-equivalent named index definition");
+                }
+                try (var rows = statement.executeQuery("""
+                        SELECT COUNT(*) FROM pragma_index_list('respawn_anchors') WHERE origin = 'c'
+                        """)) {
+                    int expected = constraint.isEmpty() ? 2 : 1;
+                    require(rows.next() && rows.getInt(1) == expected,
+                            "reopening only added an index when full location uniqueness was missing");
+                }
+                checkAnchorLocationUniqueness(unusual);
+            }
+        }
+        plugin.getLogger().info("Anchor index upgrade verified with SQLite JDBC "
+                + observer.getMetaData().getDriverVersion());
+    }
+
+    private void checkMissingAnchorIndex(boolean partial, boolean duplicate) throws Exception {
+        var connectionField = RespawnAnchorStore.class.getDeclaredField("connection");
+        connectionField.setAccessible(true);
+        Connection original = (Connection) connectionField.get(anchors);
+        try (Connection older = DriverManager.getConnection("jdbc:sqlite::memory:");
+             var statement = older.createStatement()) {
+            statement.executeUpdate("CREATE TABLE respawn_anchors (anchor_uuid TEXT PRIMARY KEY, "
+                    + "location_key TEXT NOT NULL)");
+            if (partial) {
+                statement.executeUpdate(PARTIAL_ANCHOR_INDEX);
+            }
+            String firstLocation = "Old.World;1;64;2";
+            String secondLocation = duplicate ? firstLocation : "old.world;1;64;2";
+            statement.executeUpdate("INSERT INTO respawn_anchors VALUES ('older-first', '" + firstLocation + "')");
+            statement.executeUpdate("INSERT INTO respawn_anchors VALUES ('older-second', '" + secondLocation + "')");
+            require(hasNamedAnchorIndex(older) == partial,
+                    "older fixture starts with only the expected partial index or no location index");
+            connectionField.set(anchors, older);
+            try {
+                if (duplicate) {
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        try {
+                            anchors.reload();
+                            throw new AssertionError("initialized an older anchor database with duplicate locations");
+                        } catch (IllegalStateException expected) {
+                            require(expected.getMessage().contains("Could not initialize respawn anchor schema")
+                                            && expected.getCause() instanceof SQLException failure
+                                            && (failure.getErrorCode() & 0xff) == 19
+                                            && failure.getMessage().contains("idx_respawn_anchors_location_key")
+                                            && failure.getMessage().contains("respawn_anchors.location_key"),
+                                    "duplicate locations surface a contextual schema initialization failure");
+                        }
+                        try (var rows = statement.executeQuery("""
+                                SELECT 1 FROM sqlite_schema
+                                WHERE name IN ('meta', 'idx_respawn_anchors_location_key_full')
+                                """)) {
+                            require(!rows.next(), "failed anchor initialization left no new schema objects");
+                        }
+                        require(hasNamedAnchorIndex(older) == partial && older.getAutoCommit()
+                                        && firstLocation.equals(anchorLocation(older, "older-first"))
+                                        && secondLocation.equals(anchorLocation(older, "older-second")),
+                                "failed initialization preserved both duplicate rows and restored auto-commit");
+                    }
+                } else {
+                    Path file = directory.resolve("respawn-anchor-registry.yml");
+                    String legacyUuid = UUID.randomUUID().toString();
+                    String legacyLocation = "legacy.world;3;64;4";
+                    Files.writeString(file, anchorYaml(legacyUuid, legacyLocation),
+                            StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW);
+                    try {
+                        anchors.reload();
+                        checkAnchorLocationUniqueness(older);
+                        anchors.reload();
+                        require(hasNamedAnchorIndex(older)
+                                        && firstLocation.equals(anchorLocation(older, "older-first"))
+                                        && secondLocation.equals(anchorLocation(older, "older-second"))
+                                        && legacyLocation.equals(anchorLocation(older, legacyUuid))
+                                        && importAnchors() == LegacyImportResult.ALREADY_IMPORTED,
+                                "repeated initialization preserved case-distinct rows, legacy import and its marker");
+                        checkAnchorLocationUniqueness(older);
+                    } finally {
+                        Files.delete(file);
+                    }
+                }
+            } finally {
+                connectionField.set(anchors, original);
+            }
+        }
+    }
+
+    private static boolean hasNamedAnchorIndex(Connection db) throws SQLException {
+        try (var statement = db.createStatement();
+             var rows = statement.executeQuery("""
+                     SELECT 1 FROM pragma_index_list('respawn_anchors')
+                     WHERE name = 'idx_respawn_anchors_location_key' COLLATE NOCASE
+                     """)) {
+            return rows.next();
+        }
+    }
+
+    private static void checkAnchorLocationUniqueness(Connection db) throws SQLException {
+        try (var statement = db.createStatement()) {
+            statement.executeUpdate("SAVEPOINT anchor_uniqueness");
+            try {
+                statement.executeUpdate("INSERT INTO respawn_anchors VALUES ('point-a', 'world-a;2;64;3')");
+                statement.executeUpdate("INSERT INTO respawn_anchors VALUES ('point-b', 'world-b;2;64;3')");
+                for (String world : List.of("world-a", "world-b")) {
+                    try {
+                        statement.executeUpdate("INSERT INTO respawn_anchors VALUES ('point-c', '" + world + ";2;64;3')");
+                        throw new AssertionError("accepted a second anchor at the same coordinates in " + world);
+                    } catch (SQLException expected) {
+                        require((expected.getErrorCode() & 0xff) == 19
+                                        && expected.getMessage().contains("respawn_anchors.location_key"),
+                                "the same world and coordinates violate the anchor location constraint");
+                    }
+                }
+            } finally {
+                statement.executeUpdate("ROLLBACK TO anchor_uniqueness");
+                statement.executeUpdate("RELEASE anchor_uniqueness");
+            }
+        }
+    }
+
     private void anchorYaml() throws Exception {
         Path file = directory.resolve("respawn-anchor-registry.yml");
         require(importAnchors() == LegacyImportResult.SOURCE_MISSING && !meta(ANCHOR_MARKER),
@@ -402,7 +576,11 @@ public final class LegacyImportChecks {
     }
 
     private String anchorLocation(String uuid) throws SQLException {
-        try (var statement = observer.prepareStatement("SELECT location_key FROM respawn_anchors WHERE anchor_uuid = ?")) {
+        return anchorLocation(observer, uuid);
+    }
+
+    private static String anchorLocation(Connection db, String uuid) throws SQLException {
+        try (var statement = db.prepareStatement("SELECT location_key FROM respawn_anchors WHERE anchor_uuid = ?")) {
             statement.setString(1, uuid);
             try (var rows = statement.executeQuery()) {
                 return rows.next() ? rows.getString(1) : null;

@@ -4,6 +4,7 @@ import io.papermc.paper.command.brigadier.Commands;
 import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents;
 import me.happy.rustbeds.commands.RespawnMenuCommand;
 import me.happy.rustbeds.gui.BedrockMenus;
+import me.happy.rustbeds.gui.MenuHeads;
 import me.happy.rustbeds.listeners.*;
 import me.happy.rustbeds.metrics.MetricsBootstrap;
 import me.happy.rustbeds.models.BedData;
@@ -86,6 +87,7 @@ public final class RustBeds extends JavaPlugin {
     private BedBlockStore bedBlockStore;
     private RespawnAnchorStore respawnAnchorStore;
     private UpdateChecker updateChecker;
+    private MenuHeads menuHeads;
     private BedrockMenus bedrockMenus;
     private StrawBeds strawBeds;
 
@@ -94,6 +96,7 @@ public final class RustBeds extends JavaPlugin {
     @Override
     public void onEnable() {
         instance = this;
+        menuHeads = new MenuHeads(this);
 
         backupManager = new BackupManager(this);
         migrateLegacyDataFolder();
@@ -155,6 +158,10 @@ public final class RustBeds extends JavaPlugin {
 
     public static RustBeds getInstance() {
         return instance;
+    }
+
+    public MenuHeads getMenuHeads() {
+        return menuHeads;
     }
 
     public BedrockMenus getBedrockMenus() {
@@ -299,6 +306,9 @@ public final class RustBeds extends JavaPlugin {
             candidate = initializeConfig();
         } catch (SecurityException exception) {
             throw new IOException("Could not access config.yml. Check the server file permissions", exception);
+        }
+        if (strawBeds.blocksModeChange(candidate.config())) {
+            throw new IOException("Wait for active Straw Bed sleeps and respawns to finish, then reload again to change the usage mode.");
         }
         try {
             playerBedStore.reload();

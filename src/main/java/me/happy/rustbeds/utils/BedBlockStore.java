@@ -211,7 +211,7 @@ public final class BedBlockStore implements AutoCloseable {
         return after;
     }
 
-    public record ExhaustedStrawBed(Key world, int x, int y, int z, String uuid, UUID player) {
+    public record ExhaustedStrawBed(Key world, int x, int y, int z, String uuid, UUID player, StrawBedMode mode) {
     }
 
     public synchronized boolean hasStrawBeds(Key world) throws SQLException {
@@ -233,18 +233,21 @@ public final class BedBlockStore implements AutoCloseable {
                 List<ExhaustedStrawBed> mats = new ArrayList<>();
                 while (rows.next()) {
                     mats.add(new ExhaustedStrawBed(Key.key(rows.getString(1)), rows.getInt(2), rows.getInt(3),
-                            rows.getInt(4), rows.getString(5), UUID.fromString(rows.getString(6))));
+                            rows.getInt(4), rows.getString(5), UUID.fromString(rows.getString(6)), mode));
                 }
                 return mats;
             }
         }
     }
 
-    synchronized void cancelWearCleanup(String uuid) throws SQLException {
+    synchronized void cancelWearCleanup(ExhaustedStrawBed mat) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("""
                 UPDATE bed_blocks SET wear_cleanup_mode = NULL, wear_cleanup_player = NULL WHERE bed_uuid = ?
+                    AND wear_cleanup_mode = ? AND wear_cleanup_player = ?
                 """)) {
-            statement.setString(1, uuid);
+            statement.setString(1, mat.uuid());
+            statement.setString(2, mat.mode().name());
+            statement.setString(3, mat.player().toString());
             statement.executeUpdate();
         }
     }

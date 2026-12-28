@@ -4,7 +4,9 @@ import io.papermc.paper.command.brigadier.BasicCommand;
 import io.papermc.paper.command.brigadier.CommandSourceStack;
 import me.happy.rustbeds.RustBeds;
 import me.happy.rustbeds.listeners.AdminBedsMenuHandler;
+import me.happy.rustbeds.utils.PluginKeys;
 import org.bukkit.ChatColor;
+import org.bukkit.GameMode;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
@@ -47,6 +49,7 @@ public class RespawnMenuCommand implements BasicCommand {
             case "admin" -> handleAdminCommand(sender);
             case "pending", "requests" -> handlePendingRequestsCommand(sender);
             case "reload" -> handleReloadCommand(sender);
+            case "clearinvulnerability" -> clearInvulnerability(sender, args);
             default -> sender.sendMessage(ChatColor.RED + plugin.message("beds-command-usage",
                     "Usage: /beds, /beds requests, /beds admin, or /beds reload"));
         }
@@ -66,12 +69,40 @@ public class RespawnMenuCommand implements BasicCommand {
         if (plugin.hasAdminPermission(sender)) {
             suggestions.add("admin");
             suggestions.add("reload");
+            suggestions.add("clearinvulnerability");
         }
 
         String input = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
         return suggestions.stream()
                 .filter(option -> option.startsWith(input))
                 .collect(Collectors.toList());
+    }
+
+    private void clearInvulnerability(CommandSender sender, String[] args) {
+        if (!plugin.hasAdminPermission(sender)) {
+            sender.sendMessage(ChatColor.RED + plugin.message("admin-beds-no-permission",
+                    "You do not have permission to use this command."));
+            return;
+        }
+        if (args.length != 3 || !"confirm".equalsIgnoreCase(args[2])) {
+            sender.sendMessage(ChatColor.YELLOW + "Check for intentional protection first. Usage: "
+                    + "/beds clearinvulnerability <online-player> confirm");
+            return;
+        }
+        Player target = plugin.getServer().getPlayerExact(args[1]);
+        if (target == null || target.getGameMode() != GameMode.SURVIVAL || target.isDead()
+                || target.getPersistentDataContainer().has(PluginKeys.hasProp())) {
+            sender.sendMessage(ChatColor.RED + "Choose an online Survival player outside respawn protection.");
+            return;
+        }
+        if (!target.isMarkedInvulnerable() || target.getInvulnerableTime() > 0) {
+            sender.sendMessage(ChatColor.YELLOW + "No permanent flag confirmed. Let timed immunity expire first.");
+            return;
+        }
+        target.setInvulnerable(false);
+        plugin.getLogger().info(sender.getName() + " cleared permanent invulnerability for "
+                + target.getName() + " (" + target.getUniqueId() + ")");
+        sender.sendMessage(ChatColor.GREEN + "Cleared permanent invulnerability for " + target.getName());
     }
 
     private void handlePendingRequestsCommand(CommandSender sender) {

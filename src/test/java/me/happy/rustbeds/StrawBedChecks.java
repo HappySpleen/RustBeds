@@ -1,17 +1,23 @@
 package me.happy.rustbeds;
 
 import com.destroystokyo.paper.event.block.BlockDestroyEvent;
+import me.happy.rustbeds.listeners.BedDestroyedListener;
 import me.happy.rustbeds.models.BedData;
 import me.happy.rustbeds.models.ShareInvite;
 import me.happy.rustbeds.utils.BedBlockStore.StrawBedUses;
 import me.happy.rustbeds.utils.BedBlockStore.StrawBedMode;
 import me.happy.rustbeds.utils.BedsUtils;
+import me.happy.rustbeds.utils.PlayerBedStore.DestroyedPoint;
+import me.happy.rustbeds.utils.PlayerUtils;
+import me.happy.rustbeds.utils.StrawBeds;
+import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.GameRule;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.type.Bed;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -23,12 +29,15 @@ import org.bukkit.event.block.BlockMultiPlaceEvent;
 import org.bukkit.event.block.BlockPhysicsEvent;
 import org.bukkit.event.player.PlayerBedEnterEvent;
 import org.bukkit.event.player.PlayerBedLeaveEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.world.ClockTimeSkipEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.lang.reflect.Field;
+import java.nio.file.Files;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -36,6 +45,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -82,6 +92,16 @@ final class StrawBedChecks implements Listener {
     private String legacyId;
     private String legacyZeroId;
     private boolean vetoWearRemoval;
+    private Block changedMat;
+    private String changedId;
+    private Block naturalMat;
+    private String naturalId;
+    private ParkedWear destroyedWear;
+    private ParkedWear remainingWear;
+    private ParkedWear lastOfflineWear;
+    private InventoryDragChecks.PaperMenu returningWearActor;
+    private final List<Block> returnedWearBreaks = new ArrayList<>();
+    private final List<Block> returnedWearDestructions = new ArrayList<>();
 
     @SuppressWarnings("unchecked")
     private StrawBedChecks(JavaPlugin probe, RustBeds plugin, World world) throws Exception {
@@ -113,7 +133,10 @@ final class StrawBedChecks implements Listener {
                 this::wakeAfterClockAdvance, this::checkOneUseClockAdvance,
                 this::startJointSleep, this::checkJointSleep, this::startJointMixed, this::checkJointMixed,
                 this::startJointUnlimited, this::checkJointUnlimited, this::startProtectedJointSleep,
-                this::checkProtectedJointSleep, this::checkModeSwitches));
+                this::checkProtectedJointSleep, this::checkReentrantWear, this::checkReshapedRetry,
+                this::checkNativeDestruction, this::verifyNativeDestruction,
+                this::parkWearForNativeDestruction, this::failNativeWearCleanup, this::retryNativeWearCleanup,
+                this::returnOriginalWearActor, this::verifyReturnedWear, this::checkModeSwitches));
     }
 
     static void run(JavaPlugin probe, RustBeds plugin, World world, Consumer<Throwable> completion) {
@@ -140,6 +163,9 @@ final class StrawBedChecks implements Listener {
         }
         try {
             HandlerList.unregisterAll(this);
+            if (returningWearActor != null) {
+                returningWearActor.close();
+            }
             nativePlayers.remove(handle(first.player));
             nativePlayers.remove(handle(second.player));
             updateSleepStatus();
@@ -148,7 +174,7 @@ final class StrawBedChecks implements Listener {
             world.setGameRule(GameRule.PLAYERS_SLEEPING_PERCENTAGE, sleepingPercentage);
             world.setGameRule(GameRule.DO_DAYLIGHT_CYCLE, advancesTime);
             world.setFullTime(fullTime);
-            for (int chunk = 43; chunk <= 48; chunk++) {
+            for (int chunk = 43; chunk <= 53; chunk++) {
                 world.removePluginChunkTicket(chunk, 0, probe);
             }
             plugin.getConfig().createSection("straw-beds", settings);
@@ -374,7 +400,8 @@ final class StrawBedChecks implements Listener {
         RegistrationInteractionChecks.bedEnter(first.player, foot, ALLOWED).callEvent();
         replacementId = requireMat(replacement, first.player, new StrawBedUses(-1, 2));
         require(!sleepId.equals(replacementId), "replacement gets a fresh identity and the new starting limits");
-        plugin.getStrawBeds().completeRespawn(first.player, new BedData(replacement, first.player), sleepId);
+        require(plugin.getStrawBeds().reserveRespawn(first.player, new BedData(replacement, first.player), sleepId) == null,
+                "the old identity cannot reserve a replacement");
         requireMat(replacement, first.player, new StrawBedUses(-1, 2));
     }
 
@@ -430,7 +457,7 @@ final class StrawBedChecks implements Listener {
         require(!second.player.isSleeping(), "Paper's individual tick woke the rested player at dawn");
     }
 
-    private static void tickSleeper(Player player, int ticks) throws Exception {
+    static void tickSleeper(Player player, int ticks) throws Exception {
         Object nativePlayer = handle(player);
         Field valid = nativePlayer.getClass().getField("valid");
         boolean previous = valid.getBoolean(nativePlayer);
@@ -594,6 +621,306 @@ final class StrawBedChecks implements Listener {
         require(!vetoWearRemoval, "Paper's destruction event ran and the protection listener denied final removal");
         requireMat(protectedMat, first.player, joint(0));
         require(!first.player.isSleeping(), "the protected mat still allowed the player to finish waking");
+        require(wearActor(plugin, mixedId) == null, "a veto on the foot cleared the saved wear marker");
+    }
+
+    private void checkReentrantWear() throws Exception {
+        Block vetoed = registerWearMat(816);
+        String vetoedId = BedsUtils.getRespawnPointUuid(vetoed);
+        Block replacement = registerWearMat(820);
+        String replacedId = BedsUtils.getRespawnPointUuid(replacement);
+        changedMat = registerWearMat(824);
+        changedId = BedsUtils.getRespawnPointUuid(changedMat);
+        Listener changes = new Listener() {
+            @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+            public void protectOrChange(BlockBreakEvent event) {
+                if (!(event instanceof StrawBeds.WearBreakEvent)) {
+                    return;
+                }
+                Block head = event.getBlock();
+                if (head.equals(vetoed)) {
+                    event.setCancelled(true);
+                } else if (head.equals(replacement)) {
+                    Block foot = head.getRelative(BlockFace.WEST);
+                    var old = List.of(head.getState(), foot.getState());
+                    RegistrationQuotaProbe.placeBed(world, head.getX(), Material.STRAW_BED);
+                    new BlockMultiPlaceEvent(old, foot.getRelative(BlockFace.DOWN), ItemStack.of(Material.STRAW_BED),
+                            first.player, true, EquipmentSlot.HAND).callEvent();
+                } else if (head.equals(changedMat)) {
+                    Block newFoot = head.getRelative(BlockFace.SOUTH);
+                    newFoot.getRelative(BlockFace.DOWN).setType(Material.STONE, false);
+                    head.getRelative(BlockFace.WEST).setType(Material.AIR, false);
+                    Bed bed = (Bed) Material.STRAW_BED.createBlockData();
+                    bed.setFacing(BlockFace.NORTH);
+                    bed.setPart(Bed.Part.HEAD);
+                    head.setBlockData(bed, false);
+                    bed.setPart(Bed.Part.FOOT);
+                    newFoot.setBlockData(bed, false);
+                }
+            }
+        };
+        Bukkit.getPluginManager().registerEvents(changes, probe);
+        try {
+            completeRespawn(first.player, vetoedId);
+            requireMat(vetoed, first.player, joint(0));
+            require(wearActor(plugin, vetoedId) == null, "a veto on the head cleared the saved wear marker");
+            completeRespawn(first.player, replacedId);
+            String newId = requireMat(replacement, first.player, joint(1));
+            require(!replacedId.equals(newId) && uses(replacedId) == null,
+                    "replacement during protection survived and the old binding was reconciled");
+            completeRespawn(first.player, changedId);
+            require(changedId.equals(BedsUtils.getRespawnPointUuid(changedMat))
+                            && changedMat.getRelative(BlockFace.SOUTH).getType() == Material.STRAW_BED
+                            && first.player.getUniqueId().equals(wearActor(plugin, changedId)),
+                    "same-identity reshape left both new halves and the original actor pending");
+        } finally {
+            HandlerList.unregisterAll(changes);
+        }
+        plugin.getStrawBeds().onWearActorJoin(new PlayerJoinEvent(first.player, (Component) null));
+    }
+
+    private void checkReshapedRetry() throws Exception {
+        require(changedMat.getType().isAir() && changedMat.getRelative(BlockFace.SOUTH).getType().isAir()
+                        && uses(changedId) == null && wearActor(plugin, changedId) == null,
+                "fresh protection approvals removed the reshaped mat and resolved its wear marker");
+        requireNoStrawDrops(changedMat);
+    }
+
+    private void checkNativeDestruction() throws Exception {
+        naturalMat = registerWearMat(828);
+        naturalId = requireMat(naturalMat, first.player, joint(1));
+        destroyNatively(naturalMat);
+    }
+
+    private void destroyNatively(Block mat) throws Exception {
+        Class<?> pos = Class.forName("net.minecraft.core.BlockPos");
+        Object location = pos.getConstructor(int.class, int.class, int.class)
+                .newInstance(mat.getX(), mat.getY(), mat.getZ());
+        require((boolean) level.getClass().getMethod("destroyBlock", pos, boolean.class,
+                        Class.forName("net.minecraft.world.entity.Entity"), int.class)
+                        .invoke(level, location, false, null, 512),
+                "Paper genuinely destroyed a registered mat");
+    }
+
+    private void verifyNativeDestruction() throws Exception {
+        requireBroken(naturalMat, naturalId);
+        require(owned(first.player, naturalId) == null, "native destruction still reconciled the saved owner");
+    }
+
+    private void parkWearForNativeDestruction() throws Exception {
+        var sharedActorMats = parkOfflineWear(840, 844);
+        destroyedWear = sharedActorMats.getFirst();
+        remainingWear = sharedActorMats.getLast();
+        lastOfflineWear = parkOfflineWear(848).getFirst();
+        Block head = destroyedWear.head();
+        new BlockDestroyEvent(head, Material.AIR.createBlockData(), head.getBlockData(), 0, false).callEvent();
+    }
+
+    private List<ParkedWear> parkOfflineWear(int... locations) throws Exception {
+        try (var actor = new InventoryDragChecks.PaperMenu(world)) {
+            UUID actorId = actor.player.getUniqueId();
+            var mats = new ArrayList<ParkedWear>();
+            var reservations = new ArrayList<StrawBeds.Reservation>();
+            for (int x : locations) {
+                Block head = straw(x);
+                PlayerUtils.registerRespawnPoint(actor.player, head, BedData.RespawnPointType.STRAW_BED);
+                String id = requireMat(head, actor.player, joint(1));
+                mats.add(new ParkedWear(head, id, actorId));
+                var reservation = plugin.getStrawBeds().reserveRespawn(actor.player, owned(actor.player, id), id);
+                require(reservation != null, "the original actor reserved the last use");
+                reservations.add(reservation);
+            }
+            actor.disconnect();
+            reservations.forEach(plugin.getStrawBeds()::completeRespawn);
+            return mats;
+        }
+    }
+
+    private void failNativeWearCleanup() throws Exception {
+        require(destroyedWear.head().getType() == Material.STRAW_BED, "observing a destroy event left the mat in place");
+        requireParked(destroyedWear);
+        requireParked(remainingWear);
+        requireParked(lastOfflineWear);
+        try (var db = database(); var sql = db.createStatement()) {
+            sql.executeUpdate("""
+                    CREATE TRIGGER fail_parked_wear_notice BEFORE INSERT ON pending_messages
+                    WHEN NEW.player_uuid = '%s'
+                    BEGIN SELECT RAISE(ABORT, 'parked wear notice failed'); END
+                    """.formatted(destroyedWear.actor()));
+        }
+        destroyNatively(destroyedWear.head());
+        destroyNatively(lastOfflineWear.head());
+    }
+
+    private void retryNativeWearCleanup() throws Exception {
+        var store = plugin.getPlayerBedStore();
+        try (var db = database(); var sql = db.createStatement()) {
+            try {
+                require(destroyedWear.head().getType().isAir()
+                                && store.readOwnedPoint(destroyedWear.actor(), destroyedWear.id()) != null
+                                && store.readPendingMessages(destroyedWear.actor()).isEmpty(),
+                        "the notice failure rolled back the binding and ownership removal after real destruction");
+                requireParked(destroyedWear);
+                requireParked(remainingWear);
+                requireBroken(lastOfflineWear.head(), lastOfflineWear.id());
+                require(!hasPendingWear(lastOfflineWear) && !isOfflineWearActor(lastOfflineWear.actor()),
+                        "committing destruction of the last mat retired its absent actor without a join");
+            } finally {
+                sql.executeUpdate("DROP TRIGGER fail_parked_wear_notice");
+            }
+        }
+
+        var destruction = new BedDestroyedListener(plugin);
+        destruction.retryDestroyedPoints();
+        requireBroken(destroyedWear.head(), destroyedWear.id());
+        require(!hasPendingWear(destroyedWear)
+                        && store.readOwnedPoint(destroyedWear.actor(), destroyedWear.id()) == null,
+                "journal retry retired exactly the committed original binding");
+        requireParked(remainingWear);
+        var notices = store.readPendingMessages(destroyedWear.actor());
+        require(notices.size() == 1, "successful retry queued one destruction notice");
+
+        Block location = destroyedWear.head();
+        Block foot = location.getRelative(BlockFace.WEST);
+        var replaced = List.of(location.getState(), foot.getState());
+        Block replacement = straw(location.getX());
+        new BlockMultiPlaceEvent(replaced, foot.getRelative(BlockFace.DOWN), ItemStack.of(Material.STRAW_BED),
+                second.player, true, EquipmentSlot.HAND).callEvent();
+        String replacementId = requireMat(replacement, second.player, joint(1));
+        require(!replacementId.equals(destroyedWear.id()), "the replacement has its own registered binding");
+
+        store.recordDestroyedPoints(List.of(DestroyedPoint.at(replacement, false, destroyedWear.id())));
+        destruction.retryDestroyedPoints();
+        require(replacementId.equals(requireMat(replacement, second.player, joint(1)))
+                        && store.readPendingMessages(destroyedWear.actor()).equals(notices),
+                "replaying the original binding preserved the replacement and queued no duplicate notice");
+        plugin.getStrawBeds().onWearActorJoin(new PlayerJoinEvent(second.player, (Component) null));
+    }
+
+    private void returnOriginalWearActor() throws Exception {
+        requireParked(remainingWear);
+        require(remainingWear.head().getType() == Material.STRAW_BED,
+                "another player's return left the original actor's mat waiting");
+        returningWearActor = new InventoryDragChecks.PaperMenu(world, remainingWear.actor());
+        plugin.getStrawBeds().onWearActorJoin(new PlayerJoinEvent(returningWearActor.player, (Component) null));
+    }
+
+    private void verifyReturnedWear() throws Exception {
+        Block head = remainingWear.head();
+        var halves = List.of(head, head.getRelative(BlockFace.WEST));
+        requireBroken(head, remainingWear.id());
+        require(returnedWearBreaks.equals(halves) && returnedWearDestructions.equals(halves),
+                "the original actor received one approval per half through both protection events");
+        require(!hasPendingWear(remainingWear) && !isOfflineWearActor(remainingWear.actor()),
+                "no parked state remained after the original actor's final mat was removed");
+        requireNoStrawDrops(head);
+    }
+
+    @EventHandler
+    public void observeReturnedWearBreak(BlockBreakEvent event) {
+        if (returningWearActor != null && event instanceof StrawBeds.WearBreakEvent
+                && event.getPlayer() == returningWearActor.player) {
+            returnedWearBreaks.add(event.getBlock());
+        }
+    }
+
+    @EventHandler
+    public void observeReturnedWearDestruction(BlockDestroyEvent event) {
+        if (returningWearActor != null && event instanceof StrawBeds.WearDestroyEvent) {
+            var head = remainingWear.head();
+            if (event.getBlock().equals(head) || event.getBlock().equals(head.getRelative(BlockFace.WEST))) {
+                returnedWearDestructions.add(event.getBlock());
+            }
+        }
+    }
+
+    private void requireParked(ParkedWear mat) throws Exception {
+        require(hasPendingWear(mat) && isOfflineWearActor(mat.actor())
+                        && mat.actor().equals(wearActor(plugin, mat.id())) && joint(0).equals(uses(mat.id())),
+                "the absent actor still owns pending wear for " + mat.id());
+    }
+
+    private boolean hasPendingWear(ParkedWear mat) throws Exception {
+        Field field = StrawBeds.class.getDeclaredField("exhausted");
+        field.setAccessible(true);
+        return ((Map<?, ?>) field.get(plugin.getStrawBeds())).containsKey(mat.id());
+    }
+
+    private boolean isOfflineWearActor(UUID actor) throws Exception {
+        Field field = StrawBeds.class.getDeclaredField("offlineWearActors");
+        field.setAccessible(true);
+        return ((Set<?>) field.get(plugin.getStrawBeds())).contains(actor);
+    }
+
+    private record ParkedWear(Block head, String id, UUID actor) {
+    }
+
+    private Block registerWearMat(int x) {
+        Block mat = straw(x);
+        PlayerUtils.registerRespawnPoint(first.player, mat, BedData.RespawnPointType.STRAW_BED);
+        return mat;
+    }
+
+    static void stageRestartWear(JavaPlugin probe, RustBeds plugin, World world, Consumer<Throwable> complete)
+            throws Exception {
+        // Stage after the menu probe, whose deliberate mode changes would retire this pending wear.
+        plugin.getConfig().set("straw-beds.enabled", true);
+        plugin.getConfig().set("straw-beds.usage-mode", "separate");
+        plugin.getConfig().set("straw-beds.sleep-use-limit", 1);
+        plugin.getConfig().set("straw-beds.respawn-use-limit", 1);
+        plugin.getPlayerBedStore().applyStrawBedMode(plugin.getConfig());
+        plugin.getStrawBeds().reloadCleanup();
+        world.addPluginChunkTicket(51, 0, probe);
+        world.addPluginChunkTicket(52, 0, probe);
+        world.getBlockAt(831, 99, 0).setType(Material.STONE, false);
+        world.getBlockAt(832, 99, 0).setType(Material.STONE, false);
+        Block restartMat = RegistrationQuotaProbe.placeBed(world, 832, Material.STRAW_BED);
+        String restartMatId;
+        UUID restartActor;
+        try (var actor = new InventoryDragChecks.PaperMenu(world)) {
+            restartActor = actor.player.getUniqueId();
+            PlayerUtils.registerRespawnPoint(actor.player, restartMat, BedData.RespawnPointType.STRAW_BED);
+            restartMatId = BedsUtils.getRespawnPointUuid(restartMat);
+            require(restartMatId != null, "registered a Straw Bed for offline restart wear");
+            var point = plugin.getPlayerBedStore().readOwnedPoint(restartActor, restartMatId);
+            var reservation = plugin.getStrawBeds().reserveRespawn(actor.player, point, restartMatId);
+            require(reservation != null, "reserved the Separate respawn use");
+            plugin.getStrawBeds().completeRespawn(reservation);
+            world.setTime(15000);
+            Object level = world.getClass().getMethod("getHandle").invoke(world);
+            level.getClass().getMethod("updateSkyBrightness").invoke(level);
+            sleep(actor.player, restartMat);
+            tickSleeper(actor.player, 100);
+            world.setTime(0);
+            actor.player.wakeup(false);
+            new PlayerQuitEvent(actor.player, (Component) null, PlayerQuitEvent.QuitReason.DISCONNECTED).callEvent();
+            actor.disconnect();
+        }
+        Bukkit.getScheduler().runTaskLater(probe, () -> {
+            try {
+                require(new StrawBedUses(0, 0).equals(plugin.getPlayerBedStore().readStrawBedUses(restartMatId))
+                                && restartActor.equals(wearActor(plugin, restartMatId))
+                                && restartMat.getType() == Material.STRAW_BED,
+                        "the disconnected actor's completed sleep left an exhausted mat and durable wear");
+                Files.write(probe.getDataPath().resolveSibling("straw-restart-wear.txt"),
+                        List.of(restartMatId, restartActor.toString()));
+            } catch (Exception | AssertionError | LinkageError failure) {
+                complete.accept(failure);
+                return;
+            }
+            complete.accept(null);
+        }, 3L);
+    }
+
+    private static UUID wearActor(RustBeds plugin, String id) throws SQLException {
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + plugin.getDataPath().resolve("respawn-points.db"));
+             var statement = db.prepareStatement("SELECT wear_cleanup_player FROM bed_blocks WHERE bed_uuid = ?")) {
+            statement.setString(1, id);
+            try (var rows = statement.executeQuery()) {
+                String actor = rows.next() ? rows.getString(1) : null;
+                return actor == null ? null : UUID.fromString(actor);
+            }
+        }
     }
 
     private void checkModeSwitches() throws Exception {
@@ -601,9 +928,11 @@ final class StrawBedChecks implements Listener {
         Block prior = world.getBlockAt(732, 100, 0);
         String id = requireMat(prior, first.player, new StrawBedUses(2, -1));
         requireMat(world.getBlockAt(740, 100, 0), first.player, new StrawBedUses(0, 1));
-        Block legacy = registerAt(776);
+        Block legacy = straw(776);
+        PlayerUtils.registerRespawnPoint(first.player, legacy, BedData.RespawnPointType.STRAW_BED);
         legacyId = BedsUtils.getRespawnPointUuid(legacy);
-        Block legacyZero = registerAt(780);
+        Block legacyZero = straw(780);
+        PlayerUtils.registerRespawnPoint(first.player, legacyZero, BedData.RespawnPointType.STRAW_BED);
         legacyZeroId = BedsUtils.getRespawnPointUuid(legacyZero);
         simulateLegacy(legacyId, 2, 5);
         simulateLegacy(legacyZeroId, 0, -1);
@@ -748,17 +1077,69 @@ final class StrawBedChecks implements Listener {
                 "usage exhaustion did not create a Straw Bed item drop");
     }
 
-    static void verifyRestart(JavaPlugin probe, RustBeds plugin, World world) throws Exception {
+    static void verifyRestart(JavaPlugin probe, RustBeds plugin, World world, Consumer<Throwable> complete)
+            throws Exception {
+        var saved = Files.readAllLines(probe.getDataPath().resolveSibling("straw-restart-wear.txt"));
+        String matId = saved.getFirst();
+        UUID actorId = UUID.fromString(saved.get(1));
+        Block mat = world.getBlockAt(832, 100, 0);
+        mat.getChunk().addPluginChunkTicket(probe);
+        try (var other = new InventoryDragChecks.PaperMenu(world)) {
+            plugin.getStrawBeds().onWearActorJoin(new PlayerJoinEvent(other.player, (Component) null));
+        }
+        Bukkit.getScheduler().runTaskLater(probe, () -> {
+            try {
+                require(mat.getType() == Material.STRAW_BED && actorId.equals(wearActor(plugin, matId))
+                                && new StrawBedUses(0, 0).equals(plugin.getPlayerBedStore().readStrawBedUses(matId)),
+                        "pending wear survived restart and an unrelated return while the original actor stayed offline");
+                var actor = new InventoryDragChecks.PaperMenu(world, actorId);
+                var approved = new ArrayList<Block>();
+                Listener protection = new Listener() {
+                    @EventHandler
+                    public void observeWear(BlockBreakEvent event) {
+                        if (event instanceof StrawBeds.WearBreakEvent && event.getPlayer() == actor.player) {
+                            approved.add(event.getBlock());
+                        }
+                    }
+                };
+                Bukkit.getPluginManager().registerEvents(protection, probe);
+                plugin.getStrawBeds().onWearActorJoin(new PlayerJoinEvent(actor.player, (Component) null));
+                Bukkit.getScheduler().runTaskLater(probe, () -> {
+                    try (actor) {
+                        Block foot = mat.getRelative(BlockFace.WEST);
+                        require(approved.equals(List.of(mat, foot)) && mat.getType().isAir() && foot.getType().isAir()
+                                        && wearActor(plugin, matId) == null
+                                        && plugin.getPlayerBedStore().readStrawBedUses(matId) == null,
+                                "returning original actor received both approvals and resolved wear exactly once");
+                        verifyRestartModes(probe, plugin, world);
+                    } catch (Exception | AssertionError | LinkageError failure) {
+                        complete.accept(failure);
+                        return;
+                    } finally {
+                        HandlerList.unregisterAll(protection);
+                    }
+                    complete.accept(null);
+                }, 3L);
+            } catch (Exception | AssertionError | LinkageError failure) {
+                complete.accept(failure);
+            }
+        }, 25L);
+    }
+
+    private static void verifyRestartModes(JavaPlugin probe, RustBeds plugin, World world) throws Exception {
         Block head = world.getBlockAt(732, 100, 0);
         var ids = java.nio.file.Files.readAllLines(probe.getDataPath().resolveSibling("straw-restart-id.txt"));
         String expected = ids.getFirst();
         var store = plugin.getPlayerBedStore();
-        require(joint(0).equals(store.readStrawBedUses(expected)) && joint(1).equals(store.readStrawBedUses(ids.get(1)))
-                        && joint(0).equals(store.readStrawBedUses(ids.get(2))),
-                "Joint startup used the prior action counts and the legacy caps");
         var candidate = new org.bukkit.configuration.file.YamlConfiguration();
         var configFile = plugin.getDataPath().resolve("config.yml").toFile();
         candidate.load(configFile);
+        candidate.set("straw-beds.usage-mode", "joint");
+        candidate.save(configFile);
+        plugin.reloadPluginSettings();
+        require(joint(0).equals(store.readStrawBedUses(expected)) && joint(1).equals(store.readStrawBedUses(ids.get(1)))
+                        && joint(0).equals(store.readStrawBedUses(ids.get(2))),
+                "Joint after restart used the prior action counts and the legacy caps");
         candidate.set("straw-beds.usage-mode", "separate");
         candidate.save(configFile);
         plugin.reloadPluginSettings();
@@ -825,9 +1206,13 @@ final class StrawBedChecks implements Listener {
         return player.getClass().getMethod("getHandle").invoke(player);
     }
 
-    private static void sleep(Player player, Block block) throws Exception {
+    static void sleep(Player player, Block block) throws Exception {
+        require(trySleep(player, block) && player.isSleeping(), "Paper accepted normal Straw Bed sleep");
+    }
+
+    static boolean trySleep(Player player, Block block) throws Exception {
         positionNearBed(player, block);
-        require(player.sleep(block.getLocation(), false) && player.isSleeping(), "Paper accepted normal Straw Bed sleep");
+        return player.sleep(block.getLocation(), false);
     }
 
     private void useBed(Player player, Block block) throws Exception {
@@ -845,6 +1230,10 @@ final class StrawBedChecks implements Listener {
     }
 
     private Block deployMat(Player player) throws Exception {
+        return deployMat(player, world, level);
+    }
+
+    static Block deployMat(Player player, World world, Object level) throws Exception {
         int x = 708;
         int z = 8;
         for (int dx = -1; dx <= 1; dx++) {
@@ -911,7 +1300,9 @@ final class StrawBedChecks implements Listener {
     }
 
     private void completeRespawn(Player player, String uuid) throws Exception {
-        plugin.getStrawBeds().completeRespawn(player, owned(player, uuid), uuid);
+        var reservation = plugin.getStrawBeds().reserveRespawn(player, owned(player, uuid), uuid);
+        require(reservation != null, "respawn fixture reserved an available Straw Bed use");
+        plugin.getStrawBeds().completeRespawn(reservation);
     }
 
     private interface Step {

@@ -1,6 +1,8 @@
 package me.happy.rustbeds;
 
+import com.destroystokyo.paper.profile.PlayerProfile;
 import me.happy.rustbeds.gui.BedMenuEntry;
+import me.happy.rustbeds.gui.MenuHeads;
 import me.happy.rustbeds.gui.RespawnMenuHolder;
 import me.happy.rustbeds.gui.BedStatus;
 import me.happy.rustbeds.listeners.AdminBedsMenuHandler;
@@ -11,6 +13,7 @@ import me.happy.rustbeds.utils.BedsUtils;
 import me.happy.rustbeds.utils.PluginKeys;
 import me.happy.rustbeds.utils.PlayerUtils;
 import me.happy.rustbeds.utils.RespawnSafetyUtils;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -22,12 +25,14 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.SkullMeta;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.net.URI;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.util.ArrayList;
@@ -36,7 +41,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static me.happy.rustbeds.RegistrationQuotaProbe.require;
 
@@ -46,6 +54,7 @@ final class RespawnMenuBudgetChecks {
     private static final String CLEARANCE = "safe-location-search.required-space-height-blocks";
 
     static void run(RustBeds plugin, World world) throws Exception {
+        verifyOfflineHeads();
         verifyBoundedSearch(plugin, world);
         verifyPageAndSelectionReads(plugin, world);
         verifyKnownPlayerReads(plugin, world);
@@ -196,7 +205,8 @@ final class RespawnMenuBudgetChecks {
             }
             owned.count = registry.count = 0;
             var coldPage = entries(getOwnerPage.invoke(null, player, 2)).getFirst();
-            require(coldPage.uuid().equals(coldId) && coldPage.canVerifyPoint() && coldPage.liveMaterial() == null
+            require(coldPage.uuid().equals(coldId) && coldPage.status() == BedStatus.UNLOADED
+                            && coldPage.displayMaterial() == Material.RESPAWN_ANCHOR && coldPage.canVerifyPoint() && coldPage.liveMaterial() == null
                             && owned.count == 2 && registry.count == 0 && !world.isChunkLoaded(unloadedX >> 4, 0),
                     "cold staff page had a retryable row without a registry query or chunk load");
 
@@ -207,7 +217,7 @@ final class RespawnMenuBudgetChecks {
                     "staff preview read only the selected named ownership and registry rows");
             owned.count = registry.count = 0;
             var cold = (BedMenuEntry) getOwnerEntry.invoke(null, player, coldId);
-            require(cold.status() == BedStatus.UNVERIFIABLE && cold.liveMaterial() == null && registry.count == 0
+            require(cold.status() == BedStatus.UNLOADED && cold.liveMaterial() == null && registry.count == 0
                             && owned.count == 2 && !world.isChunkLoaded(unloadedX >> 4, 0),
                     "staff preview did not load its selected cold chunk");
             plugin.getLogger().info("ADMIN_PAGE_DB_READS=1 legacy marker + 1 snapshot + 45 registry queries");
@@ -245,6 +255,65 @@ final class RespawnMenuBudgetChecks {
             }
             verifyListRefresh(plugin, world, player, points, openInventory, owned, registry);
         }
+    }
+
+    // Keep synthetic UUIDs off Mojang's service while exercising Paper's asynchronous update.
+    static void installLocalProfiles(RustBeds plugin) throws Exception {
+        var field = RustBeds.class.getDeclaredField("menuHeads");
+        field.setAccessible(true);
+        field.set(plugin, menuHeads(id -> testProfile(id).update(), task -> Bukkit.getScheduler().runTask(plugin, task)));
+    }
+
+    private static MenuHeads menuHeads(Function<UUID, CompletableFuture<PlayerProfile>> lookup, Executor executor)
+            throws Exception {
+        var constructor = MenuHeads.class.getDeclaredConstructor(Function.class, Executor.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance(lookup, executor);
+    }
+
+    private static PlayerProfile testProfile(UUID id) {
+        var profile = Bukkit.createProfile(id, "SkinTest");
+        var textures = profile.getTextures();
+        try {
+            textures.setSkin(URI.create("https://textures.minecraft.net/texture/" + "a".repeat(64)).toURL());
+        } catch (java.net.MalformedURLException invalid) {
+            throw new AssertionError(invalid);
+        }
+        profile.setTextures(textures);
+        return profile;
+    }
+
+    private static void verifyOfflineHeads() throws Exception {
+        UUID id = UUID.randomUUID();
+        var ownerItem = AdminBedsMenuHandler.class.getDeclaredMethod("createOwnerItem", OfflinePlayer.class, int.class);
+        ownerItem.setAccessible(true);
+        var head = (ItemStack) ownerItem.invoke(null, Bukkit.getOfflinePlayer(id), 1);
+        var response = new CompletableFuture<PlayerProfile>();
+        var calls = new AtomicInteger();
+        Function<UUID, CompletableFuture<PlayerProfile>> lookup = key -> {
+            calls.incrementAndGet();
+            return key.equals(id) ? response : CompletableFuture.failedFuture(new IllegalStateException());
+        };
+        var heads = menuHeads(lookup, Runnable::run);
+        var menu = Bukkit.createInventory(null, 9);
+        heads.setHead(menu, 0, id, head.clone());
+        heads.setHead(menu, 1, id, head.clone());
+        require(!((SkullMeta) menu.getItem(0).getItemMeta()).hasOwner() && calls.get() == 1,
+                "pending offline heads share one lookup and start with a default head");
+        var other = UUID.randomUUID();
+        var replacement = (ItemStack) ownerItem.invoke(null, Bukkit.getOfflinePlayer(other), 1);
+        heads.setHead(menu, 1, other, replacement.clone());
+        response.complete(testProfile(id));
+        var meta = (SkullMeta) menu.getItem(0).getItemMeta();
+        require(meta.getPlayerProfile() != null && meta.getPlayerProfile().hasTextures()
+                        && id.toString().equals(meta.getPersistentDataContainer().get(PluginKeys.adminOwner(),
+                                PersistentDataType.STRING)),
+                "resolved offline skin keeps the owner action");
+        heads.setHead(menu, 2, id, head.clone());
+        heads.setHead(menu, 3, other, replacement.clone());
+        require(calls.get() == 2 && menu.getItem(0).equals(menu.getItem(2))
+                        && replacement.equals(menu.getItem(1)) && replacement.equals(menu.getItem(3)),
+                "success and failure are cached and late skins cannot replace another player");
     }
 
     private static BedStatus menuStatus(ItemStack item) {
@@ -348,13 +417,13 @@ final class RespawnMenuBudgetChecks {
                         }
                         default -> { }
                     }
-                    owned.count = anchors.count = beds.count = 0;
+                    owned.count = owned.strawUses = anchors.count = beds.count = 0;
                     blockReads.set(0);
                     slotWrites.set(0);
                     long start = System.nanoTime();
                     refresh.invoke(null, session);
                     timings[sample] = System.nanoTime() - start;
-                    require(owned.count == 2 && anchors.count == 44 && beds.count == 1,
+                    require(owned.count == 2 && owned.strawUses == 0 && anchors.count == 44 && beds.count == 1,
                             "each refresh read a current ownership snapshot, invite count and visible-point identities");
                     require(blockReads.get() >= 45 && !world.isChunkLoaded(1_000_008 >> 4, 0),
                             "each refresh inspected only loaded points on its page");
@@ -389,6 +458,9 @@ final class RespawnMenuBudgetChecks {
                 refresh.invoke(null, session);
             }
 
+            measureStrawPages(plugin, world, player, points, counted, session, refresh, owned, anchors, beds,
+                    blockReads, slotWrites, serverField, server, observedServer);
+
             // The last-page refresh check uses a loaded row so it can run within one server tick.
             String lastId = points.getPlayerBedData().entrySet().stream()
                     .filter(row -> row.getValue().getBedName().equals("Point 090")).findFirst().orElseThrow().getKey();
@@ -410,6 +482,81 @@ final class RespawnMenuBudgetChecks {
             cancel.setAccessible(true);
             cancel.invoke(null, player.getUniqueId());
             require(store.savePlayerBeds(player.getUniqueId(), null), "removed refresh budget ownership");
+        }
+    }
+
+    private static void measureStrawPages(RustBeds plugin, World world, Player player, PlayerBedsData ordinary,
+            Inventory inventory, Object session, java.lang.reflect.Method refresh, ReadCounter owned,
+            ReadCounter anchors, ReadCounter beds, AtomicInteger blocks, AtomicInteger writes,
+            Field serverField, Server server, Server observedServer) throws Exception {
+        var config = plugin.getConfig();
+        var store = plugin.getPlayerBedStore();
+        var previous = config.getConfigurationSection("straw-beds").getValues(false);
+        var straw = new PlayerBedsData();
+        try {
+            serverField.set(null, server);
+            config.set("straw-beds.enabled", true);
+            config.set("straw-beds.max-beds", 6);
+            config.set("straw-beds.respawn-use-limit", 5);
+            for (int index = 0; index < 6; index++) {
+                int x = 450 + 3 * index;
+                var head = RegistrationQuotaProbe.placeBed(world, x, Material.STRAW_BED);
+                world.getBlockAt(x + 1, 99, 0).setType(Material.STONE, false);
+                world.getChunkAt(x >> 4, -1);
+                PlayerUtils.registerRespawnPoint(player, head, BedData.RespawnPointType.STRAW_BED);
+                String uuid = BedsUtils.getRespawnPointUuid(head);
+                require(uuid != null, "registered a Straw Bed for the page measurement");
+                var point = store.readOwnedPoint(player.getUniqueId(), uuid);
+                point.setBedName("A Straw %02d".formatted(index));
+                straw.getPlayerBedData().put(uuid, point);
+            }
+            serverField.set(null, observedServer);
+            var mixed = new PlayerBedsData();
+            mixed.getPlayerBedData().putAll(ordinary.getPlayerBedData());
+            mixed.getPlayerBedData().putAll(straw.getPlayerBedData());
+            for (var page : List.of(straw, mixed)) {
+                String label = page == straw ? "straw-only" : "mixed";
+                require(store.savePlayerBeds(player.getUniqueId(), page), "saved the " + label + " measurement");
+                for (int warmup = 0; warmup < 10; warmup++) {
+                    refresh.invoke(null, session);
+                }
+                long[] timing = new long[15];
+                int totalSql = 0;
+                int totalBlocks = 0;
+                int totalUses = 0;
+                for (int sample = 0; sample < timing.length; sample++) {
+                    owned.count = owned.strawUses = anchors.count = beds.count = 0;
+                    blocks.set(0);
+                    writes.set(0);
+                    long start = System.nanoTime();
+                    refresh.invoke(null, session);
+                    timing[sample] = System.nanoTime() - start;
+                    require(writes.get() == 0, "unchanged Straw Bed pages wrote no slots");
+                    require(owned.strawUses == straw.getPlayerBedData().size(),
+                            "only the six visible Straw Bed rows each read one balance");
+                    totalSql += owned.count + anchors.count + beds.count;
+                    totalBlocks += blocks.get();
+                    totalUses += owned.strawUses;
+                }
+                var visibleStraw = new HashSet<String>();
+                for (ItemStack item : inventory.getContents()) {
+                    if (item != null && item.getType() == Material.STRAW_BED) {
+                        var meta = item.getItemMeta();
+                        visibleStraw.add(meta.getPersistentDataContainer().get(PluginKeys.uuid(), PersistentDataType.STRING));
+                        require(meta.lore().stream().map(PlainTextComponentSerializer.plainText()::serialize)
+                                        .anyMatch("Respawn uses: 5"::equals),
+                                "each measured Straw Bed row displayed its balance");
+                    }
+                }
+                require(visibleStraw.equals(straw.getPlayerBedData().keySet()), "both measured pages showed all six mats");
+                Arrays.sort(timing);
+                plugin.getLogger().info("STRAW_LIST_REFRESH %s: %.1f SQL (%.1f wear reads), %.1f block lookups, "
+                        .formatted(label, totalSql / 15.0, totalUses / 15.0, totalBlocks / 15.0)
+                        + "0 slot writes, median %.2f ms".formatted(timing[7] / 1_000_000.0));
+            }
+        } finally {
+            config.createSection("straw-beds", previous);
+            require(store.savePlayerBeds(player.getUniqueId(), ordinary), "restored ordinary page fixture");
         }
     }
 
@@ -525,6 +672,7 @@ final class RespawnMenuBudgetChecks {
         final Connection connection;
         int count;
         int selectedReads;
+        int strawUses;
         int writes;
         private int writtenRows;
 
@@ -540,6 +688,9 @@ final class RespawnMenuBudgetChecks {
                             String query = sql.stripLeading();
                             if (query.startsWith("SELECT")) {
                                 count++;
+                                if (query.startsWith("SELECT sleep_uses, respawn_uses, joint_uses")) {
+                                    strawUses++;
+                                }
                                 if (query.contains("AND bed_uuid = ? COLLATE NOCASE")) {
                                     selectedReads++;
                                 }

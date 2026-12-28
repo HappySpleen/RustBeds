@@ -60,7 +60,7 @@ public class BedDestroyedListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onNaturalStrawBedBreak(BlockDestroyEvent event) {
-        if (event.getBlock().getType() == Material.STRAW_BED) {
+        if (!(event instanceof StrawBeds.WearDestroyEvent) && event.getBlock().getType() == Material.STRAW_BED) {
             queueExplosionCleanup(captureLivePoint(event.getBlock()), List.of(), event);
         }
     }
@@ -199,7 +199,12 @@ public class BedDestroyedListener implements Listener {
 
     public void retryDestroyedPoints() {
         var store = plugin.getPlayerBedStore();
-        store.retryDestroyedPoints().forEach((owner, notices) -> {
+        var committed = store.retryDestroyedPointsWithBindings();
+        StrawBeds strawBeds = plugin.getStrawBeds();
+        if (strawBeds != null) {
+            committed.bindings().forEach(strawBeds::onDestroyedPointCommitted);
+        }
+        committed.notices().forEach((owner, notices) -> {
             Player player = connectedPlayer.apply(owner);
             if (player != null) {
                 PlayerJoinListener.deliverPendingMessages(store, player, notices);

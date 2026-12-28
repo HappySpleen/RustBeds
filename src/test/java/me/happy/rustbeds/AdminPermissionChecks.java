@@ -1,5 +1,7 @@
 package me.happy.rustbeds;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonObject;
 import java.lang.reflect.Proxy;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -37,6 +39,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.geysermc.cumulus.form.CustomForm;
 import org.geysermc.cumulus.form.Form;
 import org.geysermc.cumulus.form.SimpleForm;
+import org.geysermc.cumulus.form.impl.FormDefinitions;
 import testsupport.floodgate.FormProbeProvider;
 import testsupport.floodgate.FormProbeProvider.SendFailure;
 
@@ -89,6 +92,10 @@ final class AdminPermissionChecks {
         var steps = new ArrayDeque<Step>(List.of(
                 () -> AdminPermissionPolicyChecks.run(plugin),
                 checks::javaOwnerCountPages,
+                checks::openJavaRoster,
+                checks::closeJavaRoster,
+                checks::closeBedrockRoster,
+                checks::checkRosterCloses,
                 checks::javaMenus,
                 checks::javaRevokeTeleport,
                 checks::javaOpenGrant,
@@ -111,6 +118,7 @@ final class AdminPermissionChecks {
                 checks::bedrockOpenNested,
                 checks::bedrockRevokeNested,
                 checks::bedrockRevokeTarget,
+                checks::bedrockOpenDetailsList,
                 checks::bedrockRevokeDetails,
                 checks::bedrockRenameOpen,
                 checks::bedrockRenameRevoke,
@@ -231,6 +239,50 @@ final class AdminPermissionChecks {
                         && meta.lore().stream().map(PlainTextComponentSerializer.plainText()::serialize)
                                 .anyMatch(countLine::equals),
                 "owner row " + slot + " preserved identity and displayed the valid saved count");
+    }
+
+    private void openJavaRoster() {
+        javaAdmin.permission = RustBeds.ADMIN_PERMISSION;
+        AdminBedsMenuHandler.openOwnerMenu(javaAdmin.player, 0);
+        Inventory roster = javaAdmin.view.getTopInventory();
+        require(roster.getItem(49).getType() == Material.BLACK_STAINED_GLASS_PANE
+                        && roster.getItem(51).getType() == Material.BARRIER
+                        && java.util.Arrays.stream(roster.getContents())
+                                .filter(item -> item != null && item.getType() == Material.BARRIER).count() == 1,
+                "Java staff roster shows one Close in the standard slot");
+        adminClick(javaAdmin, 49);
+    }
+
+    private void closeJavaRoster() {
+        require(javaAdmin.holder() != null && javaAdmin.holder().getViewType() == ViewType.OWNER_LIST,
+                "clicking the removed control leaves the Java staff roster open");
+        adminClick(javaAdmin, 51);
+    }
+
+    private void closeBedrockRoster() throws Exception {
+        bedrockAdmin.permission = RustBeds.ADMIN_PERMISSION;
+        AdminBedsMenuHandler.openOwnerMenu(bedrockAdmin.player, 0);
+        Form form = formProvider.currentForm(bedrockAdmin.id);
+        require(form instanceof SimpleForm, "Bedrock staff roster opens a simple form");
+        String payload = FormDefinitions.instance().codecFor(form).jsonData(form);
+        var buttons = new Gson().fromJson(payload, JsonObject.class).getAsJsonArray("buttons");
+        String closeText = plugin.message("manage-menu-close", "Close menu") + "\n"
+                + plugin.message("manage-menu-close-lore", "Close the beds management menu.");
+        var closeButtons = new ArrayList<Integer>();
+        for (int index = 0; index < buttons.size(); index++) {
+            if (closeText.equals(buttons.get(index).getAsJsonObject().get("text").getAsString())) {
+                closeButtons.add(index);
+            }
+        }
+        require(closeButtons.size() == 1, "serialized Bedrock staff roster shows one Close");
+        bedrockAdmin.onClose = () -> {};
+        formProvider.respond(bedrockAdmin.id, form, closeButtons.getFirst().toString());
+    }
+
+    private void checkRosterCloses() {
+        require(javaAdmin.holder() == null, "the standard Close closed the Java staff roster");
+        require(bedrockAdmin.onClose == null && formProvider.currentForm(bedrockAdmin.id) == null,
+                "the serialized Close choice dispatched the Bedrock roster close action");
     }
 
     private void javaMenus() throws Exception {
@@ -428,13 +480,16 @@ final class AdminPermissionChecks {
         bedrockAdmin.permission = null;
     }
 
-    private void bedrockRevokeDetails() throws Exception {
+    private void bedrockOpenDetailsList() throws Exception {
         requireNoBedrockView();
         require(plugin.getPlayerBedStore().readOwnedPoint(recipient, pointId) == null,
                 "Bedrock denied nested grant added no owner");
         bedrockAdmin.permission = RustBeds.ADMIN_PERMISSION;
         formProvider.respond(bedrockAdmin.id, staleForm, "0");
         AdminBedsMenuHandler.openOwnerBedsMenu(bedrockAdmin.player, owner, 0);
+    }
+
+    private void bedrockRevokeDetails() throws Exception {
         choose(bedrockAdmin, "Respawn point details");
         bedrockAdmin.permission = null;
     }
@@ -552,53 +607,69 @@ final class AdminPermissionChecks {
         probe.getLogger().info("BEDROCK_ADMIN_RENAME_DELIVERY_PROBE_PASSED");
     }
 
-    private void checkColdStaffActions(Consumer<Throwable> finish) {
-        try {
-            require(!world.isChunkLoaded(COLD_STAFF_X >> 4, 0), "existing staff chunk cooled before the test");
+    private void after(long ticks, Consumer<Throwable> finish, Step step) {
+        Bukkit.getScheduler().runTaskLater(probe, () -> {
+            try {
+                step.run();
+            } catch (Exception | AssertionError failure) {
+                finish.accept(failure);
+            }
+        }, ticks);
+    }
 
+    private void checkColdStaffActions(Consumer<Throwable> finish) {
+        after(1L, finish, () -> {
+            require(!world.isChunkLoaded(COLD_STAFF_X >> 4, 0), "existing staff chunk cooled before the test");
             javaAdmin.permission = RustBeds.ADMIN_PERMISSION;
-            AdminBedsMenuHandler.openActionMenu(javaAdmin.player, owner, 0, coldPointId);
-            var inventory = javaAdmin.view.getTopInventory();
-            require(inventory.getItem(10).getType() == Material.NAME_TAG
-                            && inventory.getItem(12).getType() == Material.ENDER_PEARL
-                            && inventory.getItem(13).getType() == Material.BARRIER
-                            && inventory.getItem(14).getType() == Material.PLAYER_HEAD
-                            && inventory.getItem(15).getType() == Material.CHEST
-                            && inventory.getItem(16).getType() == Material.BARRIER
-                            && inventory.getItem(18).getType() == Material.ARROW
-                            && !world.isChunkLoaded(COLD_STAFF_X >> 4, 0),
-                    "cold Java staff screen preserved action slots and rendered a neutral preview");
+            AdminBedsMenuHandler.openOwnerBedsMenu(javaAdmin.player, owner, 0);
+            after(15L, finish, () -> {
+                var bed = javaAdmin.view.getTopInventory().getItem(1);
+                require(bed.getType() == Material.RED_BED && bed.getItemMeta().getLore().stream()
+                                .anyMatch(line -> line.contains("Click to manage")),
+                        "staff list verified the remote bed on open");
+                AdminBedsMenuHandler.openActionMenu(javaAdmin.player, owner, 0, coldPointId);
+                after(15L, finish, () -> verifyStaffPreview(finish));
+            });
+        });
+    }
+
+    private void verifyStaffPreview(Consumer<Throwable> finish) {
+        var inventory = javaAdmin.view.getTopInventory();
+        require(inventory.getItem(10).getType() == Material.NAME_TAG
+                        && inventory.getItem(12).getType() == Material.ENDER_PEARL
+                        && inventory.getItem(13).getType() == Material.RED_BED
+                        && inventory.getItem(13).getItemMeta().getLore().stream().anyMatch(line -> line.contains("Ready"))
+                        && inventory.getItem(14).getType() == Material.PLAYER_HEAD
+                        && inventory.getItem(15).getType() == Material.CHEST
+                        && inventory.getItem(16).getType() == Material.BARRIER
+                        && inventory.getItem(18).getType() == Material.ARROW,
+                "staff actions preserved slots and showed the verified bed");
+        world.unloadChunkRequest(COLD_STAFF_X >> 4, 0);
+        after(220L, finish, () -> {
+            require(!world.isChunkLoaded(COLD_STAFF_X >> 4, 0), "staff bed cooled after preview");
             int previousTeleports = javaAdmin.teleports;
             adminClick(javaAdmin, 12);
-            // The queued Java click starts the chunk request before this permission change.
             Bukkit.getScheduler().runTask(probe, () -> javaAdmin.permission = null);
-            Bukkit.getScheduler().runTaskLater(probe, () -> {
-                try {
-                    require(javaAdmin.teleports == previousTeleports && javaAdmin.denied(),
-                            "a cold staff selection rechecked permission after loading");
-                    require(!world.isChunkLoaded(COLD_STAFF_X >> 4, 0), "cooled staff fixture again");
-                    bedrockAdmin.permission = RustBeds.ADMIN_PERMISSION;
-                    AdminBedsMenuHandler.openActionMenu(bedrockAdmin.player, owner, 0, coldPointId);
-                    SimpleForm form = (SimpleForm) formProvider.currentForm(bedrockAdmin.id);
-                    require(form.buttons().get(2).image() == null && !world.isChunkLoaded(COLD_STAFF_X >> 4, 0),
-                            "cold Bedrock staff preview carried no unverified image or chunk load");
-                    int oldCount = bedrockAdmin.teleports;
-                    choose(bedrockAdmin, "Teleport to bed");
-                    Bukkit.getScheduler().runTaskLater(probe, () -> {
-                        try {
-                            require(bedrockAdmin.teleports == oldCount + 1, "cold Bedrock staff choice verified and teleported");
-                            finish.accept(null);
-                        } catch (AssertionError error) {
-                            finish.accept(error);
-                        }
-                    }, 110L);
-                } catch (Exception | AssertionError failure) {
-                    finish.accept(failure);
-                }
-            }, 260L);
-        } catch (Exception | AssertionError failure) {
-            finish.accept(failure);
-        }
+            after(260L, finish, () -> {
+                require(javaAdmin.teleports == previousTeleports && javaAdmin.denied(),
+                        "a cold staff selection rechecked permission after loading");
+                require(!world.isChunkLoaded(COLD_STAFF_X >> 4, 0), "cooled staff fixture again");
+                bedrockAdmin.permission = RustBeds.ADMIN_PERMISSION;
+                AdminBedsMenuHandler.openActionMenu(bedrockAdmin.player, owner, 0, coldPointId);
+                after(15L, finish, () -> verifyBedrockPreview(finish));
+            });
+        });
+    }
+
+    private void verifyBedrockPreview(Consumer<Throwable> finish) throws Exception {
+        SimpleForm form = (SimpleForm) formProvider.currentForm(bedrockAdmin.id);
+        require(form.buttons().get(2).image().data().endsWith("bed_red"), "Bedrock preview verified the live bed");
+        int oldCount = bedrockAdmin.teleports;
+        choose(bedrockAdmin, "Teleport to bed");
+        after(110L, finish, () -> {
+            require(bedrockAdmin.teleports == oldCount + 1, "cold Bedrock staff choice verified and teleported");
+            finish.accept(null);
+        });
     }
 
     private void openActions(TestPlayer admin) {

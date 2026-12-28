@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-12-27
+
+Requires **Paper 26.3** and **Java 25 or newer**.
+
+### Fixed
+- Players returning through the End exit portal can choose a respawn point from their bed menu again.
+- Respawn and admin menus check visible beds, Straw Beds and anchors when opened, even across unloaded chunks. The respawn countdown starts when choices appear, and selections are checked again before use.
+- Beds across chunk boundaries keep both halves and nearby landing terrain loaded during respawn verification, preventing a valid selection from failing while neighboring chunks load.
+- Admin and sharing menus now show skins for offline players when Paper can find them. Heads update in place, and repeated visits reuse cached results for 10 minutes.
+- Respawn menus now block damage and mob targeting without saving temporary immunity as permanent invulnerability. After ruling out intentional protection, admins can use `/beds clearinvulnerability <online-player> confirm` for an affected Survival player.
+- RustBeds now blocks regular bed and Straw Bed claims when WorldGuard denies sleep on either half, including automatic Straw Bed claims on placement.
+- Destroyed Straw Beds release pending wear for offline players once cleanup succeeds, while their other worn-out beds still wait for them to return.
+- The Multiverse Straw Bed preflight ignores unrelated teleports and reports contention failures instead of passing them.
+- New stable releases require a final version from upstream main. Previously published releases can still be verified.
+- Stable release candidates must pass the release workflow checks before they can be handed off for publishing.
+- The staff player list shows a single Close menu control on Java and Bedrock.
+- The first player to start sleeping or respawning gets the last shared Straw Bed use. A failed respawn or an early wake frees the use, and a completed sleep counts even if the player disconnects right after waking.
+- The server keeps its current Straw Bed usage mode while players are sleeping or respawning at Straw Beds. Retry the reload once those actions have finished.
+- If the player who used up a Straw Bed goes offline before it can be removed, the exhausted mat stays protected and waits for that player to return, even across a restart. Wear still respects protection plugins on both halves.
+- Open Java bed lists update Straw Bed uses when another owner spends one. Bedrock shows current uses when opening or navigating the menu.
+- Remove the redundant SQLite respawn-anchor location index only when an equivalent unique constraint remains.
+- Older respawn anchor databases regain protection against duplicate locations during upgrade, even if the existing index only covers some locations. If duplicates already exist, initialization reports the problem and preserves every saved anchor.
+
 ## [1.12.0] - 2026-12-11
 
 Requires **Paper 26.3** and **Java 25 or newer**.

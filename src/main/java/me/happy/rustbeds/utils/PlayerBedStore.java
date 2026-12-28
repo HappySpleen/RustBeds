@@ -450,15 +450,14 @@ public class PlayerBedStore implements AutoCloseable {
         });
     }
 
-    public synchronized BedBlockStore.StrawBedUses completeStrawBedSleep(String uuid, UUID playerId) throws SQLException {
-        return transaction(() -> BedBlockStore.spendStrawBedUse(connection, uuid, strawBedMode(), true, playerId));
-    }
-
-    public synchronized BedBlockStore.StrawBedUses completeStrawBedRespawn(String uuid, UUID playerId,
-            long cooldownUntil) throws SQLException {
+    synchronized BedBlockStore.StrawBedUses completeStrawBedUse(String uuid, BedBlockStore.StrawBedMode mode,
+            boolean sleep, UUID playerId, long cooldownUntil) throws SQLException {
         return transaction(() -> {
-            var uses = BedBlockStore.spendStrawBedUse(connection, uuid, strawBedMode(), false, playerId);
-            if (uses != null && cooldownUntil > 0) {
+            var uses = BedBlockStore.spendStrawBedUse(connection, uuid, mode, sleep, playerId);
+            if (uses == null) {
+                throw new SQLException("Reserved Straw Bed use was unavailable for " + uuid);
+            }
+            if (!sleep && cooldownUntil > 0) {
                 writeRespawnCooldown(connection, playerId, uuid, cooldownUntil);
             }
             return uses;
@@ -735,8 +734,16 @@ public class PlayerBedStore implements AutoCloseable {
         saveDestroyedPointJournal();
     }
 
-    public synchronized Map<UUID, List<PendingMessage>> retryDestroyedPoints() {
+    public record DestructionResult(List<DestroyedPoint> bindings, Map<UUID, List<PendingMessage>> notices) {
+    }
+
+    public Map<UUID, List<PendingMessage>> retryDestroyedPoints() {
+        return retryDestroyedPointsWithBindings().notices();
+    }
+
+    public synchronized DestructionResult retryDestroyedPointsWithBindings() {
         saveDestroyedPointJournal();
+        List<DestroyedPoint> committedBindings = new ArrayList<>();
         Map<UUID, List<PendingMessage>> committedNotices = new LinkedHashMap<>();
         for (DestroyedPoint captured : destroyedPoints.snapshot()) {
             try {
@@ -745,13 +752,14 @@ public class PlayerBedStore implements AutoCloseable {
                     removeDestroyedPoint(point).forEach((owner, notice) ->
                             committedNotices.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(notice));
                     destroyedPoints.remove(point);
+                    committedBindings.add(point);
                 }
             } catch (SQLException | IOException | RuntimeException exception) {
                 logSqlWarning("Could not reconcile destroyed respawn point " + captured, exception);
             }
         }
         saveDestroyedPointJournal();
-        return committedNotices;
+        return new DestructionResult(committedBindings, committedNotices);
     }
 
     private DestroyedPoint resolveDestroyedPoint(DestroyedPoint captured) throws SQLException, IOException {

@@ -117,23 +117,70 @@ public class RespawnAnchorStore implements AutoCloseable {
     }
 
     private void initializeSchema() {
-        try (Statement statement = connection.createStatement()) {
+        try {
+            SqliteTransactions.run(connection, () -> {
+                initializeSchema(connection);
+                return null;
+            }, this::close, plugin.getLogger());
+        } catch (SQLException exception) {
+            throw new IllegalStateException("Could not initialize respawn anchor schema", exception);
+        }
+    }
+
+    private static void initializeSchema(Connection db) throws SQLException {
+        try (Statement statement = db.createStatement()) {
             statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS respawn_anchors (
                         anchor_uuid TEXT PRIMARY KEY,
                         location_key TEXT NOT NULL UNIQUE
                     )
                     """);
-            statement.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS idx_respawn_anchors_location_key "
-                    + "ON respawn_anchors (location_key)");
             statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS meta (
                         key TEXT PRIMARY KEY,
                         value TEXT NOT NULL
                     )
                     """);
-        } catch (SQLException exception) {
-            throw new IllegalStateException("Could not initialize respawn anchor schema", exception);
+            boolean namedIndex = false;
+            boolean equivalentNamedIndex = false;
+            boolean constraintIndex = false;
+            boolean uniqueLocations = false;
+            try (ResultSet indexes = statement.executeQuery("""
+                    SELECT i.origin, i.name = 'idx_respawn_anchors_location_key' COLLATE NOCASE AS named,
+                           i."unique" = 1 AND i.partial = 0 AND COUNT(*) = 1
+                               AND MAX(col.name = 'location_key' COLLATE NOCASE
+                                   AND col.coll = 'BINARY' COLLATE NOCASE) = 1 AS equivalent
+                    FROM pragma_index_list('respawn_anchors', 'main') AS i
+                    LEFT JOIN pragma_index_xinfo(i.name, 'main') AS col ON col."key" = 1
+                    GROUP BY i.name, i.origin, i."unique", i.partial
+                    """)) {
+                while (indexes.next()) {
+                    boolean named = indexes.getBoolean("named");
+                    boolean equivalent = indexes.getBoolean("equivalent");
+                    String origin = indexes.getString("origin");
+                    namedIndex |= named;
+                    equivalentNamedIndex |= named && equivalent && "c".equals(origin);
+                    constraintIndex |= equivalent && ("u".equals(origin) || "pk".equals(origin));
+                    uniqueLocations |= equivalent;
+                }
+            }
+            if (equivalentNamedIndex && constraintIndex) {
+                statement.executeUpdate("DROP INDEX main.idx_respawn_anchors_location_key");
+            } else if (!uniqueLocations) {
+                // Preserve a legacy index that covers only part of the table or uses different keys.
+                String indexName = namedIndex ? "idx_respawn_anchors_location_key_full"
+                        : "idx_respawn_anchors_location_key";
+                try {
+                    statement.executeUpdate("""
+                            CREATE UNIQUE INDEX main.%s
+                            ON respawn_anchors (location_key COLLATE BINARY)
+                            """.formatted(indexName));
+                } catch (SQLException exception) {
+                    throw new SQLException("Could not restore unique respawn anchor locations "
+                            + "(" + indexName + "): " + exception.getMessage(),
+                            exception.getSQLState(), exception.getErrorCode(), exception);
+                }
+            }
         }
     }
 

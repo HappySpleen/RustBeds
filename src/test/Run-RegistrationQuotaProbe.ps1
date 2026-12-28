@@ -3,11 +3,14 @@ param(
     [Parameter(Mandatory)]
     [string]$PaperJar,
     [string]$MultiverseJar,
+    [string]$WorldGuardJar,
+    [string]$WorldEditJar,
     [string]$SleepSyncJar,
     [string]$SleepSyncConfig,
     [string]$ProbeConfig,
     [switch]$AcceptEula,
     [switch]$StrawBedsOnly,
+    [switch]$InjectUnexpectedStrawMove,
     [string]$RustBedsJar,
     [string]$WorkRoot = [IO.Path]::GetTempPath(),
     [ValidateRange(1, 2147483647)]
@@ -15,7 +18,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($WorldGuardJar -or $WorldEditJar) {
+    if (!$WorldGuardJar -or !$WorldEditJar -or $StrawBedsOnly -or $SleepSyncJar -or $MultiverseJar) {
+        throw 'Run the WorldGuard checks separately with both -WorldGuardJar and -WorldEditJar.'
+    }
+}
 if (!$AcceptEula) { throw 'Paper requires agreement to the Minecraft EULA. Pass -AcceptEula if you agree.' }
+if ($InjectUnexpectedStrawMove -and (!$MultiverseJar -or $SleepSyncJar)) {
+    throw '-InjectUnexpectedStrawMove requires -MultiverseJar and the Straw Bed contention checks.'
+}
 
 function Get-JarFile([string]$Path, [string]$Role) {
     if (!(Test-Path -LiteralPath $Path -PathType Leaf) -or [IO.Path]::GetExtension($Path) -ine '.jar') {
@@ -105,6 +116,10 @@ Write-Output "Logs: stdout=$stdout; stderr=$stderr; Paper=$latest"
 
 New-Item -ItemType Directory -Path $rustBedsData | Out-Null
 $stagedPlugin = Join-Path $plugins $artifactName
+if ($WorldGuardJar) {
+    Copy-Item -LiteralPath (Get-JarFile $WorldGuardJar 'WorldGuard').FullName -Destination (Join-Path $plugins 'WorldGuard.jar')
+    Copy-Item -LiteralPath (Get-JarFile $WorldEditJar 'WorldEdit').FullName -Destination (Join-Path $plugins 'WorldEdit.jar')
+}
 Copy-Item -LiteralPath $plugin.FullName -Destination $stagedPlugin
 try {
     Assert-RustBedsJar $stagedPlugin $version $apiVersion
@@ -139,7 +154,7 @@ version: 1
 main: me.happy.rustbeds.RegistrationQuotaProbe
 api-version: '26.3'
 depend: [RustBeds, floodgate]
-softdepend: [Multiverse-Core, SleepSync]
+softdepend: [Multiverse-Core, SleepSync, WorldGuard]
 commands:
   rustbeds-probe-spawn:
     description: Records a confirmed default respawn during the probe
@@ -218,12 +233,14 @@ $required = @(
     'OFFLINE_NOTICE_PROBE_PASSED'
     'BEDROCK_ADMIN_RENAME_DELIVERY_PROBE_PASSED'
     'ADMIN_PERMISSION_PROBE_PASSED'
+    'OFFLINE_MENU_SKIN_PROBE_PASSED'
     if ($multiverse) { 'TELEPORT_COMPLETION_PROBE_PASSED' }
     'UPDATE_CHECKER_PROBE_PASSED'
     'JAVA_MENU_CLICK_PROBE_PASSED'
     'RESPAWN_PROTECTION_PROBE_PASSED'
     'PENDING_SPAWN_PROBE_PASSED'
     'BEDROCK_POINT_SNAPSHOT_PROBE_PASSED'
+    'BEDROCK_CROSS_WORLD_MENU_PROBE_PASSED'
     'LEGACY_BED_DESTINATION_PROBE_PASSED'
     'WORLD_POLICY_RESPAWN_PROBE_PASSED'
     'BEDROCK_MANAGE_DEATH_DELIVERY_PROBE_PASSED'
@@ -233,9 +250,19 @@ $required = @(
     'RUSTBEDS_PREFLIGHT_PASSED'
 )
 $serverArguments = @('-Xms512M', '-Xmx1G', '-Dcom.mojang.eula.agree=true', '-jar', 'paper.jar', 'nogui')
+if ($WorldGuardJar) {
+    $serverArguments = @('-Drustbeds.probe.worldguard=true') + $serverArguments
+    $required = @('WORLDGUARD_PROBE_PASSED', 'RUSTBEDS_PREFLIGHT_PASSED')
+}
 if ($StrawBedsOnly) {
     $serverArguments = @('-Drustbeds.probe.straw-beds-only=true') + $serverArguments
     $required = @('STRAW_BED_PROBE_PASSED', 'STRAW_BED_MENU_PROBE_PASSED', 'RUSTBEDS_PREFLIGHT_PASSED')
+}
+if (!$sleepSync -and $multiverse) {
+    $required += 'STRAW_BED_CONTENTION_PROBE_PASSED'
+}
+if ($InjectUnexpectedStrawMove) {
+    $serverArguments = @('-Drustbeds.probe.unexpected-straw-move=true') + $serverArguments
 }
 if ($sleepSync) {
     $serverArguments = @('-Drustbeds.probe.sleepsync=true') + $serverArguments
@@ -281,12 +308,15 @@ try {
 $passed = @{}
 $probeFailure = $null
 $startupFailure = $null
+$uncaughtHookFailure = $null
 foreach ($log in @($stdout, $stderr)) {
     foreach ($line in Get-Content -LiteralPath $log) {
         if ($line -cmatch '\[RegistrationQuotaProbe\] ([A-Z_]+_PROBE_PASSED|RUSTBEDS_PREFLIGHT_PASSED)\s*$') {
             $passed[$Matches[1]] = $true
         } elseif (!$probeFailure -and $line -cmatch '\[RegistrationQuotaProbe\] (RUSTBEDS_PROBE_FAILED\b.*)$') {
             $probeFailure = $Matches[1]
+        } elseif (!$uncaughtHookFailure -and $line -cmatch '^\s*java\.lang\.AssertionError: (one controllable move belongs to the respawning owner|Overlapping Straw Bed transport call|Unexpected Straw Bed transport call|only one live teleport per connection)') {
+            $uncaughtHookFailure = $line.Trim()
         } elseif (!$startupFailure -and $line -match 'Failed to start the minecraft server|Error occurred while enabling|Could not load plugin|^Error: |^Exception in thread ') {
             $startupFailure = $line
         }
@@ -299,7 +329,9 @@ foreach ($marker in $required) {
 }
 $failure = $probeFailure
 if (!$failure) {
-    if ($timedOut) { $failure = "Paper timed out after $TimeoutSeconds seconds." }
+    if ($uncaughtHookFailure) { $failure = "Uncaught transport assertion. $uncaughtHookFailure" }
+    elseif ($InjectUnexpectedStrawMove) { $failure = 'The injected transport call did not report a suite failure.' }
+    elseif ($timedOut) { $failure = "Paper timed out after $TimeoutSeconds seconds." }
     elseif ($null -eq $exitCode) { $failure = "Could not read Paper's exit code." }
     elseif ($exitCode -ne 0) { $failure = "Paper exited with code $exitCode." }
     elseif ($missing.Count) { $failure = 'Required results are incomplete.' }

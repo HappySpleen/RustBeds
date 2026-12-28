@@ -47,7 +47,8 @@ public class PlayerUtils {
     public static void setPropPlayer(Player player) {
         PersistentDataContainer data = player.getPersistentDataContainer();
         if (Boolean.TRUE.equals(savedProperty(data, PluginKeys.hasProp(), PersistentDataType.BOOLEAN))) {
-            if (data.has(PluginKeys.respawnMenuInvulnerability(), PersistentDataType.BOOLEAN)) {
+            if (data.has(PluginKeys.isInvisible(), PersistentDataType.BOOLEAN)
+                    && !data.has(PluginKeys.respawnMenuInvulnerability())) {
                 return;
             }
             // Recover a legacy snapshot or an effect still awaiting cleanup before taking a new snapshot.
@@ -55,7 +56,7 @@ public class PlayerUtils {
         }
 
         boolean enableFlight = plugin.getConfig().getBoolean("spawn-on-sky");
-        data.set(PluginKeys.respawnMenuInvulnerability(), PersistentDataType.BOOLEAN, player.isInvulnerable());
+        data.remove(PluginKeys.respawnMenuInvulnerability());
         data.set(PluginKeys.isInvisible(), PersistentDataType.BOOLEAN, player.isInvisible());
         data.set(PluginKeys.canPickupItems(), PersistentDataType.BOOLEAN, player.getCanPickupItems());
         data.set(PluginKeys.lastWalkSpeed(), PersistentDataType.FLOAT, player.getWalkSpeed());
@@ -65,7 +66,6 @@ public class PlayerUtils {
         }
         data.set(PluginKeys.hasProp(), PersistentDataType.BOOLEAN, true);
 
-        player.setInvulnerable(true);
         player.setInvisible(true);
         player.setCanPickupItems(false);
         player.setWalkSpeed(0);
@@ -95,8 +95,14 @@ public class PlayerUtils {
             return;
         }
 
-        restoreProperty(data, PluginKeys.respawnMenuInvulnerability(), PersistentDataType.BOOLEAN,
-                player::setInvulnerable);
+        // Only older builds wrote the permanent flag. A saved true may include timed immunity.
+        // Never promote that ambiguous value, or re-enable a flag someone else removed.
+        NamespacedKey legacy = PluginKeys.respawnMenuInvulnerability();
+        if (Boolean.FALSE.equals(savedProperty(data, legacy, PersistentDataType.BOOLEAN))
+                && player.isMarkedInvulnerable()) {
+            player.setInvulnerable(false);
+        }
+        data.remove(legacy);
         restoreProperty(data, PluginKeys.isInvisible(), PersistentDataType.BOOLEAN, player::setInvisible);
         restoreProperty(data, PluginKeys.canPickupItems(), PersistentDataType.BOOLEAN, player::setCanPickupItems);
         restoreProperty(data, PluginKeys.lastWalkSpeed(), PersistentDataType.FLOAT, speed -> {
@@ -264,8 +270,14 @@ public class PlayerUtils {
         }
         RegistrationStatus status;
         try {
+            if (!anchor && plugin.getServer().getPluginManager().isPluginEnabled("WorldGuard")
+                    && WorldGuardSleep.denied(player, point)) {
+                player.sendMessage(ChatColor.RED + plugin.message("bed-sleep-denied-message",
+                        "You can't claim this bed because sleeping is disabled here."));
+                return;
+            }
             status = plugin.getPlayerBedStore().registerRespawnPoint(player, point, type);
-        } catch (SQLException | RuntimeException exception) {
+        } catch (SQLException | RuntimeException | LinkageError exception) {
             plugin.getLogger().log(Level.WARNING, "Could not register a respawn point for " + player.getUniqueId(),
                     exception);
             player.sendMessage(ChatColor.RED + plugin.message("respawn-point-registration-unavailable",

@@ -5,7 +5,6 @@ import me.happy.rustbeds.utils.BedBlockStore.StrawBedMode;
 import org.bukkit.ChatColor;
 import org.bukkit.Location;
 
-import java.sql.SQLException;
 import java.util.List;
 
 public final class RespawnPointMenuLore {
@@ -34,26 +33,24 @@ public final class RespawnPointMenuLore {
             lore.add(anchorChargesLine(plugin, entry));
             hasMetadata = true;
         }
-        if (entry.bedData().isStrawBed()) {
-            try {
-                var uses = plugin.getPlayerBedStore().readStrawBedUses(entry.uuid());
-                if (uses != null) {
-                    if (uses.mode() == StrawBedMode.JOINT) {
-                        lore.add(ChatColor.GOLD + plugin.message("straw-bed-joint-uses", "Shared uses: {1}")
-                                .replace("{1}", formatUses(plugin, uses.sleep())));
-                    } else {
-                        lore.add(ChatColor.GOLD + plugin.message("straw-bed-sleep-uses", "Sleep uses: {1}")
-                                .replace("{1}", formatUses(plugin, uses.sleep())));
-                        lore.add(ChatColor.GOLD + plugin.message("straw-bed-respawn-uses", "Respawn uses: {1}")
-                                .replace("{1}", formatUses(plugin, uses.respawn())));
-                    }
-                    hasMetadata = true;
-                }
-            } catch (SQLException exception) {
-                plugin.getLogger().fine("Could not read Straw Bed uses for " + entry.uuid() + ": " + exception.getMessage());
-            }
+        return appendStrawUsesLore(lore, plugin, entry) || hasMetadata;
+    }
+
+    public static boolean appendStrawUsesLore(List<String> lore, RustBeds plugin, BedMenuEntry entry) {
+        var uses = entry.strawUses();
+        if (uses == null) {
+            return false;
         }
-        return hasMetadata;
+        if (uses.mode() == StrawBedMode.JOINT) {
+            lore.add(ChatColor.GOLD + plugin.message("straw-bed-joint-uses", "Shared uses: {1}")
+                    .replace("{1}", formatUses(plugin, uses.sleep())));
+        } else {
+            lore.add(ChatColor.GOLD + plugin.message("straw-bed-sleep-uses", "Sleep uses: {1}")
+                    .replace("{1}", formatUses(plugin, uses.sleep())));
+            lore.add(ChatColor.GOLD + plugin.message("straw-bed-respawn-uses", "Respawn uses: {1}")
+                    .replace("{1}", formatUses(plugin, uses.respawn())));
+        }
+        return true;
     }
 
     private static String formatUses(RustBeds plugin, int uses) {
